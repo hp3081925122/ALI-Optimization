@@ -106,6 +106,7 @@ public final class ParseOptHelper {
         ENCHANT_SINGLE_MATCH_CACHE.clear();
         cachedReverseProvider = null;
         REVERSE_REGISTRY_CACHE.clear();
+        TooltipSectionOptHelper.clear();
     }
 
     /**

@@ -11,14 +11,24 @@ import com.yanny.aci.api.NumberFunctions;
 import com.yanny.aci.manager.ManagedRegistry;
 import com.yanny.aci.tooltip.TooltipBuilder;
 import com.yanny.aci.tooltip.TooltipNode;
+import com.yanny.ali.api.IServerRegistry;
 import com.yanny.ali.api.IServerUtils;
 import com.yanny.ali.api.NumberModifier;
 import com.yanny.ali.manager.AliServerRegistry;
+import com.yanny.ali.plugin.common.nodes.MissingNode;
+import com.yanny.ali.plugin.glm.GlobalLootModifierUtils;
+import com.yanny.ali.plugin.glm.ILootContextPreparer;
+import com.yanny.ali.plugin.glm.IPageResolver;
+import com.yanny.ali.plugin.glm.LootPage;
+import com.yanny.ali.plugin.glm.Verdict;
 import com.yanny.ali.plugin.server.MissingTooltipUtils;
 import com.yanny.ali.plugin.server.TooltipUtils;
+import net.minecraft.core.HolderGetter;
+import net.minecraft.core.component.DataComponentType;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.crafting.Ingredient;
 import net.minecraft.world.level.storage.loot.LootTable;
 import net.minecraft.world.level.storage.loot.entries.LootPoolEntryContainer;
 import net.minecraft.world.level.storage.loot.functions.LootItemConditionalFunction;
@@ -45,19 +55,28 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.BiFunction;
+import java.util.function.Function;
 
 /**
- * 优化 AliServerRegistry 热路径（S3）：
- * 1. unwrapFunction / unwrapCondition 及修改器应用使用无 Optional 直查，常见单元素场景零列表分配。
- * 2. getEntryWeight / convertIntNumber 消除双重查表与 NumberConverters 包装开销。
- * 3. getEntryChildren / getValueTooltip 直接 try/catch 调用，消除三层 Lambda 捕获对象。
- * 4. 维护 LootTable -> ResourceLocation 反向索引，将 getLootTable(Either.right) 从 O(N) 降为 O(1)。
+ * 优化 AliServerRegistry 热路径（S3 & M8）：
+ * 1. 全量高频注册表查询（entry/function/condition/ingredient/component/value/number/pageResolver）
+ *    改用无 Optional 直查 + 直接 try/catch，彻底消除数百万次 Optional 装箱与三层捕获型 Lambda 分配。
+ * 2. unwrapFunction / unwrapCondition 及修改器应用对无包装器场景零列表分配。
+ * 3. 维护 LootTable -> ResourceLocation 反向索引，将 getLootTable(Either.right) 从 O(N) 降为 O(1)。
  */
 @Mixin(value = AliServerRegistry.class, remap = false)
 public abstract class MixinAliServerRegistry {
+    @Unique
+    private static final IServerRegistry.EntryFactory<LootPoolEntryContainer> ALIOPT_MISSING_ENTRY_FACTORY =
+            (u, e, c, s, l, f, o) -> new MissingNode(MissingTooltipUtils.getMissingEntryTooltip(u, e).build());
+
     @Shadow
     @Final
     private static Logger LOGGER;
+
+    @Shadow
+    @Final
+    private ManagedRegistry<Class<?>, IServerRegistry.EntryFactory<?>> entryFactories;
 
     @Shadow
     @Final
@@ -69,11 +88,35 @@ public abstract class MixinAliServerRegistry {
 
     @Shadow
     @Final
+    private ManagedRegistry<Class<?>, NumberConverter<IServerUtils, NumberProvider>> numberConverters;
+
+    @Shadow
+    @Final
     private ManagedRegistry<Class<?>, NumberConverter<IServerUtils, NumberProvider>> intNumberConverters;
 
     @Shadow
     @Final
+    private ManagedRegistry<Class<?>, BiFunction<IServerUtils, LootPoolEntryContainer, TooltipBuilder>> entryTooltips;
+
+    @Shadow
+    @Final
+    private ManagedRegistry<Class<?>, BiFunction<IServerUtils, LootItemFunction, TooltipBuilder>> functionTooltips;
+
+    @Shadow
+    @Final
+    private ManagedRegistry<Class<?>, BiFunction<IServerUtils, LootItemCondition, TooltipBuilder>> conditionTooltips;
+
+    @Shadow
+    @Final
+    private ManagedRegistry<Class<?>, BiFunction<IServerUtils, Ingredient, TooltipBuilder>> ingredientTooltips;
+
+    @Shadow
+    @Final
     private ManagedRegistry<Class<?>, BiFunction<IServerUtils, Object, TooltipBuilder>> valueTooltips;
+
+    @Shadow
+    @Final
+    private ManagedRegistry<DataComponentType<?>, BiFunction<IServerUtils, Object, TooltipBuilder>> dataComponentTypeTooltips;
 
     @Shadow
     @Final
@@ -94,6 +137,18 @@ public abstract class MixinAliServerRegistry {
     @Shadow
     @Final
     private ManagedRegistry<Class<?>, BiFunction<IServerUtils, LootItemCondition, List<LootItemCondition>>> conditionUnwrappers;
+
+    @Shadow
+    @Final
+    private ManagedRegistry<Class<?>, IPageResolver<Object>> pageResolvers;
+
+    @Shadow
+    @Final
+    private List<Function<Ingredient, Object>> ingredientUnwrappers;
+
+    @Shadow
+    @Final
+    private List<ILootContextPreparer> lootContextPreparers;
 
     @Shadow
     @Final
@@ -118,6 +173,271 @@ public abstract class MixinAliServerRegistry {
 
     @Unique
     private final IdentityHashMap<LootTable, ResourceLocation> aliopt$reverseLootTableMap = new IdentityHashMap<>(4096);
+
+    @Unique
+    private final IdentityHashMap<IServerRegistry.EntryFactory<?>, IServerRegistry.EntryFactory<?>> aliopt$wrappedEntryFactories =
+            new IdentityHashMap<>(32);
+
+    @Unique
+    private void aliopt$logOnce(String text, Throwable e) {
+        if (this.loggedOnce.add(text)) {
+            LOGGER.warn("{}: {}", text, e.getMessage(), e);
+        }
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    @Inject(method = "getEntryFactory", at = @At("HEAD"), cancellable = true)
+    private void aliopt$fastGetEntryFactory(
+            IServerUtils utils,
+            LootPoolEntryContainer type,
+            CallbackInfoReturnable<IServerRegistry.EntryFactory<?>> cir
+    ) {
+        if (!AlioptConfig.enableRegistryHotPathOpt()) {
+            return;
+        }
+        IServerRegistry.EntryFactory raw = ((ManagedRegistryAccess<Class<?>, IServerRegistry.EntryFactory<?>>) (Object) this.entryFactories)
+                .aliopt$getRaw(type.getClass());
+        if (raw == null) {
+            cir.setReturnValue(ALIOPT_MISSING_ENTRY_FACTORY);
+            return;
+        }
+        IServerRegistry.EntryFactory<?> wrapped = this.aliopt$wrappedEntryFactories.get(raw);
+        if (wrapped == null) {
+            wrapped = (u, e, c, s, l, f, o) -> {
+                try {
+                    return raw.create(u, e, c, s, l, f, o);
+                } catch (Throwable err) {
+                    aliopt$logOnce("Failed to build entry for " + ManagedRegistry.classKeyName(e.getClass()) + ", showing it as unsupported", err);
+                    return ALIOPT_MISSING_ENTRY_FACTORY.create(u, e, c, s, l, f, o);
+                }
+            };
+            this.aliopt$wrappedEntryFactories.put(raw, wrapped);
+        }
+        cir.setReturnValue(wrapped);
+    }
+
+    @SuppressWarnings("unchecked")
+    @Inject(method = "getEntryTooltip", at = @At("HEAD"), cancellable = true)
+    private void aliopt$fastGetEntryTooltip(
+            IServerUtils utils,
+            LootPoolEntryContainer entry,
+            CallbackInfoReturnable<TooltipBuilder> cir
+    ) {
+        if (!AlioptConfig.enableRegistryHotPathOpt()) {
+            return;
+        }
+        Class<?> cls = entry.getClass();
+        BiFunction<IServerUtils, LootPoolEntryContainer, TooltipBuilder> renderer =
+                ((ManagedRegistryAccess<Class<?>, BiFunction<IServerUtils, LootPoolEntryContainer, TooltipBuilder>>) (Object) this.entryTooltips)
+                        .aliopt$findRaw(cls);
+        if (renderer != null) {
+            try {
+                cir.setReturnValue(renderer.apply(utils, entry));
+            } catch (Throwable e) {
+                aliopt$logOnce("Failed to build entry tooltip for " + ManagedRegistry.classKeyName(cls) + ", showing it as unsupported", e);
+                cir.setReturnValue(MissingTooltipUtils.getMissingEntryTooltip(utils, entry));
+            }
+            return;
+        }
+        try {
+            TooltipBuilder tooltip = MissingTooltipUtils.getMissingEntryTooltip(utils, entry);
+            this.entryTooltips.reportAutoDetected(cls);
+            cir.setReturnValue(tooltip);
+        } catch (Throwable e) {
+            this.entryTooltips.reportMissing(cls);
+            throw e;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    @Inject(method = "getFunctionTooltip", at = @At("HEAD"), cancellable = true)
+    private void aliopt$fastGetFunctionTooltip(
+            IServerUtils utils,
+            LootItemFunction function,
+            CallbackInfoReturnable<TooltipBuilder> cir
+    ) {
+        if (!AlioptConfig.enableRegistryHotPathOpt()) {
+            return;
+        }
+        Class<?> cls = function.getClass();
+        BiFunction<IServerUtils, LootItemFunction, TooltipBuilder> renderer =
+                ((ManagedRegistryAccess<Class<?>, BiFunction<IServerUtils, LootItemFunction, TooltipBuilder>>) (Object) this.functionTooltips)
+                        .aliopt$findRaw(cls);
+        if (renderer != null) {
+            try {
+                cir.setReturnValue(renderer.apply(utils, function));
+            } catch (Throwable e) {
+                aliopt$logOnce("Failed to build function tooltip for " + ManagedRegistry.classKeyName(cls) + ", showing it as unsupported", e);
+                cir.setReturnValue(MissingTooltipUtils.getMissingFunctionTooltip(utils, function));
+            }
+            return;
+        }
+        try {
+            TooltipBuilder tooltip = MissingTooltipUtils.getMissingFunctionTooltip(utils, function);
+            this.functionTooltips.reportAutoDetected(cls);
+            cir.setReturnValue(tooltip);
+        } catch (Throwable e) {
+            this.functionTooltips.reportMissing(cls);
+            throw e;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    @Inject(method = "getConditionTooltip", at = @At("HEAD"), cancellable = true)
+    private void aliopt$fastGetConditionTooltip(
+            IServerUtils utils,
+            LootItemCondition condition,
+            CallbackInfoReturnable<TooltipBuilder> cir
+    ) {
+        if (!AlioptConfig.enableRegistryHotPathOpt()) {
+            return;
+        }
+        Class<?> cls = condition.getClass();
+        BiFunction<IServerUtils, LootItemCondition, TooltipBuilder> renderer =
+                ((ManagedRegistryAccess<Class<?>, BiFunction<IServerUtils, LootItemCondition, TooltipBuilder>>) (Object) this.conditionTooltips)
+                        .aliopt$findRaw(cls);
+        if (renderer != null) {
+            try {
+                cir.setReturnValue(renderer.apply(utils, condition));
+            } catch (Throwable e) {
+                aliopt$logOnce("Failed to build condition tooltip for " + ManagedRegistry.classKeyName(cls) + ", showing it as unsupported", e);
+                cir.setReturnValue(MissingTooltipUtils.getMissingConditionTooltip(utils, condition));
+            }
+            return;
+        }
+        try {
+            TooltipBuilder tooltip = MissingTooltipUtils.getMissingConditionTooltip(utils, condition);
+            this.conditionTooltips.reportAutoDetected(cls);
+            cir.setReturnValue(tooltip);
+        } catch (Throwable e) {
+            this.conditionTooltips.reportMissing(cls);
+            throw e;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    @Inject(method = "getIngredientTooltip", at = @At("HEAD"), cancellable = true)
+    private void aliopt$fastGetIngredientTooltip(
+            IServerUtils utils,
+            Ingredient ingredient,
+            CallbackInfoReturnable<TooltipBuilder> cir
+    ) {
+        if (!AlioptConfig.enableRegistryHotPathOpt()) {
+            return;
+        }
+        for (int i = 0; i < this.ingredientUnwrappers.size(); ++i) {
+            Function<Ingredient, Object> unwrapper = this.ingredientUnwrappers.get(i);
+            Object unwrapped;
+            try {
+                unwrapped = unwrapper.apply(ingredient);
+            } catch (Throwable e) {
+                aliopt$logOnce("Failed to run ingredient unwrapper " + ManagedRegistry.classKeyName(unwrapper.getClass()), e);
+                unwrapped = null;
+            }
+            if (unwrapped == null) {
+                continue;
+            }
+            Class<?> unwrappedClass = unwrapped.getClass();
+            BiFunction<IServerUtils, Object, TooltipBuilder> renderer =
+                    ((ManagedRegistryAccess<Class<?>, BiFunction<IServerUtils, Object, TooltipBuilder>>) (Object) this.valueTooltips)
+                            .aliopt$getRaw(unwrappedClass);
+            if (renderer == null) {
+                cir.setReturnValue(MissingTooltipUtils.getMissingIngredientTooltip(utils, ingredient));
+                return;
+            }
+            try {
+                cir.setReturnValue(renderer.apply(utils, unwrapped));
+            } catch (Throwable e) {
+                aliopt$logOnce("Failed to build ingredient tooltip for " + ManagedRegistry.classKeyName(unwrappedClass) + ", showing it as unsupported", e);
+                cir.setReturnValue(MissingTooltipUtils.getMissingIngredientTooltip(utils, ingredient));
+            }
+            return;
+        }
+        Class<?> cls = ingredient.getClass();
+        BiFunction<IServerUtils, Ingredient, TooltipBuilder> renderer =
+                ((ManagedRegistryAccess<Class<?>, BiFunction<IServerUtils, Ingredient, TooltipBuilder>>) (Object) this.ingredientTooltips)
+                        .aliopt$findRaw(cls);
+        if (renderer != null) {
+            try {
+                cir.setReturnValue(renderer.apply(utils, ingredient));
+            } catch (Throwable e) {
+                aliopt$logOnce("Failed to build ingredient tooltip for " + ManagedRegistry.classKeyName(cls) + ", showing it as unsupported", e);
+                cir.setReturnValue(MissingTooltipUtils.getMissingIngredientTooltip(utils, ingredient));
+            }
+            return;
+        }
+        try {
+            TooltipBuilder tooltip = MissingTooltipUtils.getMissingIngredientTooltip(utils, ingredient);
+            this.ingredientTooltips.reportAutoDetected(cls);
+            cir.setReturnValue(tooltip);
+        } catch (Throwable e) {
+            this.ingredientTooltips.reportMissing(cls);
+            throw e;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    @Inject(method = "getDataComponentTypeTooltip", at = @At("HEAD"), cancellable = true)
+    private void aliopt$fastGetDataComponentTypeTooltip(
+            IServerUtils utils,
+            DataComponentType<?> type,
+            Object value,
+            CallbackInfoReturnable<TooltipBuilder> cir
+    ) {
+        if (!AlioptConfig.enableRegistryHotPathOpt()) {
+            return;
+        }
+        BiFunction<IServerUtils, Object, TooltipBuilder> renderer =
+                ((ManagedRegistryAccess<DataComponentType<?>, BiFunction<IServerUtils, Object, TooltipBuilder>>) (Object) this.dataComponentTypeTooltips)
+                        .aliopt$getRaw(type);
+        cir.setReturnValue(renderer != null
+                ? renderer.apply(utils, value)
+                : MissingTooltipUtils.getMissingDataComponentTypeTooltip(utils, type, value));
+    }
+
+    @SuppressWarnings("unchecked")
+    @Inject(method = "convertNumber", at = @At("HEAD"), cancellable = true)
+    private void aliopt$fastConvertNumber(
+            IServerUtils utils,
+            NumberProvider numberProvider,
+            List<TooltipNode> conditions,
+            CallbackInfoReturnable<NumberExpr> cir
+    ) {
+        if (!AlioptConfig.enableRegistryHotPathOpt()) {
+            return;
+        }
+        NumberConverter<IServerUtils, NumberProvider> converter =
+                ((ManagedRegistryAccess<Class<?>, NumberConverter<IServerUtils, NumberProvider>>) (Object) this.numberConverters)
+                        .aliopt$getRaw(numberProvider.getClass());
+        if (converter == null) {
+            cir.setReturnValue(NumberExpr.opaque(safeNumberProviderTypeId(numberProvider)));
+            return;
+        }
+        try {
+            cir.setReturnValue(converter.convert(utils, numberProvider, conditions));
+        } catch (Throwable e) {
+            String id = safeNumberProviderTypeId(numberProvider);
+            LOGGER.warn("Failed to convert number provider {}: {}", id, e.getMessage(), e);
+            cir.setReturnValue(NumberExpr.opaque(id));
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    @Inject(method = "testPage", at = @At("HEAD"), cancellable = true)
+    private void aliopt$fastTestPage(
+            IServerUtils utils,
+            Object value,
+            LootPage page,
+            CallbackInfoReturnable<Verdict> cir
+    ) {
+        if (!AlioptConfig.enableRegistryHotPathOpt()) {
+            return;
+        }
+        IPageResolver<Object> resolver = ((ManagedRegistryAccess<Class<?>, IPageResolver<Object>>) (Object) this.pageResolvers)
+                .aliopt$getRaw(value.getClass());
+        HolderGetter.Provider lootData = utils.getServerLevel().getServer().reloadableRegistries().lookup();
+        cir.setReturnValue(GlobalLootModifierUtils.testPage(utils, value, page, resolver, this.lootContextPreparers, lootData));
+    }
 
     @SuppressWarnings("unchecked")
     @Inject(method = "unwrapFunction", at = @At("HEAD"), cancellable = true)
@@ -219,10 +539,7 @@ public abstract class MixinAliServerRegistry {
         try {
             cir.setReturnValue(getter.apply(utils, entry));
         } catch (Throwable e) {
-            String text = "Failed to build entry children for " + ManagedRegistry.classKeyName(entry.getClass()) + ", showing it as unsupported";
-            if (this.loggedOnce.add(text)) {
-                LOGGER.warn("{}: {}", text, e.getMessage(), e);
-            }
+            aliopt$logOnce("Failed to build entry children for " + ManagedRegistry.classKeyName(entry.getClass()) + ", showing it as unsupported", e);
             cir.setReturnValue(Collections.emptyList());
         }
     }
@@ -261,10 +578,7 @@ public abstract class MixinAliServerRegistry {
         try {
             cir.setReturnValue(renderer.apply(utils, value));
         } catch (Throwable e) {
-            String text = "Failed to build value tooltip for " + ManagedRegistry.classKeyName(valueClass) + ", showing it as unsupported";
-            if (this.loggedOnce.add(text)) {
-                LOGGER.warn("{}: {}", text, e.getMessage(), e);
-            }
+            aliopt$logOnce("Failed to build value tooltip for " + ManagedRegistry.classKeyName(valueClass) + ", showing it as unsupported", e);
             cir.setReturnValue(MissingTooltipUtils.getMissingValueTooltip(utils, value));
         }
     }
@@ -417,6 +731,7 @@ public abstract class MixinAliServerRegistry {
     @Inject(method = "clearData", at = @At("TAIL"))
     private void aliopt$onClearData(CallbackInfo ci) {
         this.aliopt$reverseLootTableMap.clear();
+        this.aliopt$wrappedEntryFactories.clear();
     }
 
     @Inject(method = "clearCaches", at = @At("TAIL"))

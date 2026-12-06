@@ -14,4 +14,7 @@ import java.util.List;
 public interface LootPoolSingletonAccessor {
     @Accessor("functions")
     List<LootItemFunction> aliopt$getFunctions();
+
+    @Accessor("quality")
+    int aliopt$getQuality();
 }
