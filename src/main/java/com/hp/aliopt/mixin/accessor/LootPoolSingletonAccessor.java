@@ -12,4 +12,7 @@ import org.spongepowered.asm.mixin.gen.Accessor;
 public interface LootPoolSingletonAccessor {
     @Accessor("functions")
     LootItemFunction[] aliopt$getFunctions();
+
+    @Accessor("quality")
+    int aliopt$getQuality();
 }

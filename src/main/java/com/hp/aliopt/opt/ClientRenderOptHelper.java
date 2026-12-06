@@ -15,12 +15,14 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.locale.Language;
 import net.minecraft.network.chat.Component;
+import net.minecraft.world.entity.EntityType;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.math.RoundingMode;
 import java.text.DecimalFormat;
 import java.text.DecimalFormatSymbols;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -36,9 +38,12 @@ import java.util.Objects;
  */
 public final class ClientRenderOptHelper {
     private static final int MAX_TOOLTIP_LINES_CACHE = 256;
+    private static final int MAX_MULTI_TOOLTIP_CACHE = 128;
     private static final int MAX_SCROLL_LAYOUT_CACHE = 32;
     private static final int MAX_SLOT_COUNT_CACHE = 16384;
     private static final int MAX_TRADER_HEADER_CACHE = 128;
+    private static final int MAX_ENTITY_NAME_CACHE = 512;
+    private static final int MAX_VIEWPORT_DEPTH = 16;
 
     /** C1: ThreadLocal 复用 DecimalFormat，避免逐帧逐数字创建格式化器 */
     private static final ThreadLocal<CachedDecimalFormat> DECIMAL_FORMAT = new ThreadLocal<>();
@@ -61,6 +66,26 @@ public final class ClientRenderOptHelper {
                     return size() > MAX_TOOLTIP_LINES_CACHE;
                 }
             };
+
+    /** C1/H1: 多节点 List<TooltipNode> -> 不可变 List<TooltipLine> 的有界 LRU 缓存 */
+    private static final LinkedHashMap<MultiTooltipLinesKey, List<TooltipLine>> MULTI_TOOLTIP_LINES_CACHE =
+            new LinkedHashMap<>(192, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<MultiTooltipLinesKey, List<TooltipLine>> eldest) {
+                    return size() > MAX_MULTI_TOOLTIP_CACHE;
+                }
+            };
+
+    /** H1: EntityType 名称悬浮提示缓存（按 advancedTooltips 分桶，随语言切换清空） */
+    private static final IdentityHashMap<EntityType<?>, List<TooltipLine>> ENTITY_NAME_SIMPLE_CACHE = new IdentityHashMap<>(128);
+    private static final IdentityHashMap<EntityType<?>, List<TooltipLine>> ENTITY_NAME_ADV_CACHE = new IdentityHashMap<>(128);
+
+    /** H2: AbstractScrollWidget 当前渲染期的内容空间可见视口栈（仅在渲染线程使用） */
+    private static int viewportDepth = 0;
+    private static final int[] VIEWPORT_MIN_X = new int[MAX_VIEWPORT_DEPTH];
+    private static final int[] VIEWPORT_MIN_Y = new int[MAX_VIEWPORT_DEPTH];
+    private static final int[] VIEWPORT_MAX_X = new int[MAX_VIEWPORT_DEPTH];
+    private static final int[] VIEWPORT_MAX_Y = new int[MAX_VIEWPORT_DEPTH];
 
     /** C1: ScrollableTooltip 跨实例 Layout 缓存 */
     private static final LinkedHashMap<ScrollLayoutKey, Object> SCROLL_LAYOUT_CACHE =
@@ -91,9 +116,13 @@ public final class ClientRenderOptHelper {
      */
     public static void clearClientCaches() {
         TOOLTIP_LINES_CACHE.clear();
+        MULTI_TOOLTIP_LINES_CACHE.clear();
         SCROLL_LAYOUT_CACHE.clear();
         SLOT_COUNT_CACHE.clear();
         TRADER_HEADER_CACHE.clear();
+        ENTITY_NAME_SIMPLE_CACHE.clear();
+        ENTITY_NAME_ADV_CACHE.clear();
+        viewportDepth = 0;
         lastLanguage = null;
     }
 
@@ -101,8 +130,11 @@ public final class ClientRenderOptHelper {
         Language current = Language.getInstance();
         if (current != lastLanguage) {
             TOOLTIP_LINES_CACHE.clear();
+            MULTI_TOOLTIP_LINES_CACHE.clear();
             SCROLL_LAYOUT_CACHE.clear();
             TRADER_HEADER_CACHE.clear();
+            ENTITY_NAME_SIMPLE_CACHE.clear();
+            ENTITY_NAME_ADV_CACHE.clear();
             lastLanguage = current;
         }
     }
@@ -182,6 +214,98 @@ public final class ClientRenderOptHelper {
         List<TooltipLine> immutable = raw.isEmpty() ? Collections.emptyList() : List.copyOf(raw);
         TOOLTIP_LINES_CACHE.put(key, immutable);
         return immutable;
+    }
+
+    @NotNull
+    public static List<TooltipLine> getOrComputeTooltipLines(
+            List<TooltipNode> tooltips,
+            int pad,
+            boolean showAdvanced,
+            TooltipStyle style,
+            NumberOptions options
+    ) {
+        int size = tooltips.size();
+        if (size == 0) {
+            return Collections.emptyList();
+        }
+        if (size == 1) {
+            // 直接透传单节点缓存列表引用，保证 ScrollableTooltip 按引用命中的排版缓存 100% 生效
+            return getOrComputeTooltipLines(tooltips.get(0), pad, showAdvanced, style, options);
+        }
+        checkLanguageEpoch();
+        TooltipNode[] snapshot = new TooltipNode[size];
+        for (int i = 0; i < size; ++i) {
+            snapshot[i] = tooltips.get(i);
+        }
+        MultiTooltipLinesKey key = new MultiTooltipLinesKey(snapshot, pad, showAdvanced, style, options);
+        List<TooltipLine> cached = MULTI_TOOLTIP_LINES_CACHE.get(key);
+        if (cached != null) {
+            return cached;
+        }
+        ArrayList<TooltipLine> merged = new ArrayList<>();
+        for (int i = 0; i < size; ++i) {
+            merged.addAll(getOrComputeTooltipLines(snapshot[i], pad, showAdvanced, style, options));
+        }
+        List<TooltipLine> immutable = merged.isEmpty() ? Collections.emptyList() : List.copyOf(merged);
+        MULTI_TOOLTIP_LINES_CACHE.put(key, immutable);
+        return immutable;
+    }
+
+    @Nullable
+    public static List<TooltipLine> getCachedEntityNameTooltip(EntityType<?> type, boolean advanced) {
+        checkLanguageEpoch();
+        return (advanced ? ENTITY_NAME_ADV_CACHE : ENTITY_NAME_SIMPLE_CACHE).get(type);
+    }
+
+    public static List<TooltipLine> putCachedEntityNameTooltip(EntityType<?> type, boolean advanced, List<TooltipLine> lines) {
+        List<TooltipLine> immutable = lines.isEmpty() ? Collections.emptyList() : List.copyOf(lines);
+        IdentityHashMap<EntityType<?>, List<TooltipLine>> map = advanced ? ENTITY_NAME_ADV_CACHE : ENTITY_NAME_SIMPLE_CACHE;
+        if (map.size() >= MAX_ENTITY_NAME_CACHE) {
+            map.clear();
+        }
+        map.put(type, immutable);
+        return immutable;
+    }
+
+    // ==================== H2: 滚动控件内容空间视口栈 ====================
+
+    public static void pushViewport(int minX, int minY, int maxX, int maxY) {
+        if (viewportDepth < MAX_VIEWPORT_DEPTH) {
+            VIEWPORT_MIN_X[viewportDepth] = minX;
+            VIEWPORT_MIN_Y[viewportDepth] = minY;
+            VIEWPORT_MAX_X[viewportDepth] = maxX;
+            VIEWPORT_MAX_Y[viewportDepth] = maxY;
+        }
+        ++viewportDepth;
+    }
+
+    public static void popViewport() {
+        if (viewportDepth > 0) {
+            --viewportDepth;
+        }
+    }
+
+    public static boolean hasActiveViewport() {
+        return viewportDepth > 0 && viewportDepth <= MAX_VIEWPORT_DEPTH;
+    }
+
+    public static int getCurrentViewportMinY() {
+        return VIEWPORT_MIN_Y[viewportDepth - 1];
+    }
+
+    public static int getCurrentViewportMaxY() {
+        return VIEWPORT_MAX_Y[viewportDepth - 1];
+    }
+
+    public static boolean isOutsideCurrentViewport(int x, int y, int width, int height) {
+        if (viewportDepth <= 0 || viewportDepth > MAX_VIEWPORT_DEPTH) {
+            return false;
+        }
+        int idx = viewportDepth - 1;
+        return y + height < VIEWPORT_MIN_Y[idx]
+                || y > VIEWPORT_MAX_Y[idx]
+                || x + width < VIEWPORT_MIN_X[idx]
+                || x > VIEWPORT_MAX_X[idx];
     }
 
     @Nullable
@@ -332,6 +456,60 @@ public final class ClientRenderOptHelper {
                     && this.showAdvanced == other.showAdvanced
                     && Objects.equals(this.style, other.style)
                     && Objects.equals(this.options, other.options);
+        }
+    }
+
+    private static final class MultiTooltipLinesKey {
+        final TooltipNode[] nodes;
+        final int pad;
+        final boolean showAdvanced;
+        final TooltipStyle style;
+        final NumberOptions options;
+        final int hash;
+
+        MultiTooltipLinesKey(TooltipNode[] nodes, int pad, boolean showAdvanced, TooltipStyle style, NumberOptions options) {
+            this.nodes = nodes;
+            this.pad = pad;
+            this.showAdvanced = showAdvanced;
+            this.style = style;
+            this.options = options;
+            int h = 1;
+            for (int i = 0; i < nodes.length; ++i) {
+                h = 31 * h + System.identityHashCode(nodes[i]);
+            }
+            h = 31 * h + pad;
+            h = 31 * h + (showAdvanced ? 1 : 0);
+            h = 31 * h + Objects.hashCode(style);
+            h = 31 * h + Objects.hashCode(options);
+            this.hash = h;
+        }
+
+        @Override
+        public int hashCode() {
+            return this.hash;
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof MultiTooltipLinesKey other)) {
+                return false;
+            }
+            if (this.nodes.length != other.nodes.length
+                    || this.pad != other.pad
+                    || this.showAdvanced != other.showAdvanced
+                    || !Objects.equals(this.style, other.style)
+                    || !Objects.equals(this.options, other.options)) {
+                return false;
+            }
+            for (int i = 0; i < this.nodes.length; ++i) {
+                if (this.nodes[i] != other.nodes[i]) {
+                    return false;
+                }
+            }
+            return true;
         }
     }
 

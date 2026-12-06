@@ -7,6 +7,7 @@ import com.hp.aliopt.opt.ClientRenderOptHelper;
 import com.hp.aliopt.opt.FastCompressionUtils;
 import com.hp.aliopt.opt.ParseOptHelper;
 import com.yanny.aci.CommonLogUtils;
+import com.yanny.aci.tooltip.TooltipLine;
 import com.yanny.ali.api.IClientUtils;
 import com.yanny.ali.api.IDataNode;
 import com.yanny.ali.api.IItemNode;
@@ -15,9 +16,11 @@ import com.yanny.ali.compatibility.common.TradeLootType;
 import com.yanny.ali.compatibility.common.TraderHeader;
 import com.yanny.ali.network.LootDataReader;
 import io.netty.buffer.ByteBuf;
+import net.minecraft.client.Minecraft;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.item.ItemStack;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -176,6 +179,26 @@ public abstract class MixinGenericUtils {
     private static void aliopt$cachedTraderHeaderReturn(TradeLootType type, int maxWidth, CallbackInfoReturnable<TraderHeader> cir) {
         if (AlioptConfig.enableViewerCompatOpt() && cir.getReturnValue() != null) {
             ClientRenderOptHelper.putCachedTraderHeader(type, maxWidth, cir.getReturnValue());
+        }
+    }
+
+    @Inject(method = "getEntityNameTooltip", at = @At("HEAD"), cancellable = true)
+    private static void aliopt$cachedEntityNameTooltipHead(EntityType<?> type, CallbackInfoReturnable<List<TooltipLine>> cir) {
+        if (!AlioptConfig.enableClientRenderOpt()) {
+            return;
+        }
+        boolean advanced = Minecraft.getInstance().options.advancedItemTooltips;
+        List<TooltipLine> cached = ClientRenderOptHelper.getCachedEntityNameTooltip(type, advanced);
+        if (cached != null) {
+            cir.setReturnValue(cached);
+        }
+    }
+
+    @Inject(method = "getEntityNameTooltip", at = @At("RETURN"), cancellable = true)
+    private static void aliopt$cachedEntityNameTooltipReturn(EntityType<?> type, CallbackInfoReturnable<List<TooltipLine>> cir) {
+        if (AlioptConfig.enableClientRenderOpt() && cir.getReturnValue() != null) {
+            boolean advanced = Minecraft.getInstance().options.advancedItemTooltips;
+            cir.setReturnValue(ClientRenderOptHelper.putCachedEntityNameTooltip(type, advanced, cir.getReturnValue()));
         }
     }
 }

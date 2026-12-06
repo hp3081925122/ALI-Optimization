@@ -3,15 +3,20 @@ package com.hp.aliopt.mixin;
 import com.hp.aliopt.config.AlioptConfig;
 import com.hp.aliopt.mixin.accessor.EnchantRandomlyFunctionAccessor;
 import com.hp.aliopt.mixin.accessor.LootItemConditionalFunctionAccessor;
+import com.hp.aliopt.mixin.accessor.RandomChanceConditionAccessor;
 import com.hp.aliopt.opt.ParseOptHelper;
 import com.yanny.aci.api.NumberExpr;
 import com.yanny.aci.tooltip.TooltipBuilder;
+import com.yanny.aci.tooltip.TooltipNode;
 import com.yanny.ali.api.IServerUtils;
 import com.yanny.ali.plugin.server.TooltipUtils;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.level.storage.loot.functions.EnchantRandomlyFunction;
+import net.minecraft.world.level.storage.loot.functions.LootItemFunction;
+import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
+import net.minecraft.world.level.storage.loot.predicates.LootItemRandomChanceCondition;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -26,6 +31,18 @@ import java.util.List;
  */
 @Mixin(value = TooltipUtils.class, remap = false)
 public abstract class MixinTooltipUtils {
+    @Inject(method = "getItemStack", at = @At("HEAD"), cancellable = true)
+    private static void aliopt$fastEmptyGetItemStack(
+            IServerUtils utils,
+            ItemStack itemStack,
+            List<LootItemFunction> functions,
+            CallbackInfoReturnable<ItemStack> cir
+    ) {
+        if (AlioptConfig.enableParseAndEncodeOpt() && functions.isEmpty()) {
+            cir.setReturnValue(itemStack);
+        }
+    }
+
     @Inject(method = "luck", at = @At("HEAD"), cancellable = true)
     private static void aliopt$cachedLuck(CallbackInfoReturnable<NumberExpr.Var> cir) {
         if (AlioptConfig.enableParseAndEncodeOpt()) {
@@ -103,5 +120,62 @@ public abstract class MixinTooltipUtils {
             }
         }
         ci.cancel();
+    }
+
+    @Inject(method = "conditional", at = @At("HEAD"), cancellable = true)
+    private static void aliopt$fastConditional(
+            IServerUtils utils,
+            NumberExpr original,
+            NumberExpr modified,
+            List<LootItemCondition> predicates,
+            List<TooltipNode> conditions,
+            CallbackInfoReturnable<NumberExpr> cir
+    ) {
+        if (!AlioptConfig.enableParseAndEncodeOpt()) {
+            return;
+        }
+        boolean allConstantChance = true;
+        double probability = 1.0;
+        for (int i = 0; i < predicates.size(); ++i) {
+            List<LootItemCondition> unwrapped = utils.unwrapCondition(utils, predicates.get(i));
+            for (int j = 0; j < unwrapped.size(); ++j) {
+                LootItemCondition leaf = unwrapped.get(j);
+                if (leaf instanceof LootItemRandomChanceCondition rand) {
+                    probability *= ((RandomChanceConditionAccessor) (Object) rand).aliopt$getProbability();
+                } else {
+                    allConstantChance = false;
+                    break;
+                }
+            }
+            if (!allConstantChance) {
+                break;
+            }
+        }
+        if (allConstantChance) {
+            if (probability >= 1.0) {
+                cir.setReturnValue(modified);
+                return;
+            }
+            if (probability <= 0.0) {
+                cir.setReturnValue(original);
+                return;
+            }
+            cir.setReturnValue(NumberExpr.weighted(List.of(
+                    new NumberExpr.WeightedEntry(probability, modified),
+                    new NumberExpr.WeightedEntry(1.0 - probability, original)
+            )));
+            return;
+        }
+        TooltipNode condition = TooltipBuilder.array(b -> {
+            for (int i = 0; i < predicates.size(); ++i) {
+                b.add(utils.getConditionTooltip(utils, predicates.get(i)));
+            }
+        }).build();
+        int index = -1;
+        if (condition != TooltipNode.empty()) {
+            index = conditions.size();
+            conditions.add(condition);
+        }
+        cir.setReturnValue(NumberExpr.cond(List.of(new NumberExpr.Branch(index, modified)), original));
     }
 }
