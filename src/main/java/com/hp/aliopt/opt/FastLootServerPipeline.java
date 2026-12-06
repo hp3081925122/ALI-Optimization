@@ -4,12 +4,14 @@ import com.google.common.base.Suppliers;
 import com.hp.aliopt.Aliopt;
 import com.hp.aliopt.config.AlioptConfig;
 import com.hp.aliopt.mixin.accessor.AbstractServerAccessor;
+import com.hp.aliopt.mixin.accessor.CompositeEntryBaseAccessor;
 import com.hp.aliopt.mixin.accessor.LootItemAccessor;
 import com.hp.aliopt.mixin.accessor.LootPoolAccessor;
 import com.hp.aliopt.mixin.accessor.LootPoolEntryAccessor;
 import com.hp.aliopt.mixin.accessor.LootPoolSingletonAccessor;
 import com.hp.aliopt.mixin.accessor.LootTableAccessor;
 import com.hp.aliopt.mixin.accessor.NestedLootTableAccessor;
+import com.hp.aliopt.mixin.accessor.TagEntryAccessor;
 import com.yanny.aci.CommonLogUtils;
 import com.yanny.aci.api.NumberExpr;
 import com.yanny.aci.network.NetworkUtils;
@@ -43,6 +45,7 @@ import com.yanny.ali.plugin.common.TraderDetector;
 import com.yanny.ali.plugin.common.nodes.EntityLootTableNode;
 import com.yanny.ali.plugin.common.nodes.LootTableNode;
 import com.yanny.ali.plugin.common.trades.TradeNode;
+import com.yanny.ali.plugin.server.TooltipUtils;
 import com.yanny.ali.plugin.glm.IPageLootModifier;
 import com.yanny.ali.plugin.glm.LootPage;
 import com.yanny.ali.plugin.glm.Match;
@@ -69,9 +72,14 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.storage.loot.BuiltInLootTables;
 import net.minecraft.world.level.storage.loot.LootPool;
 import net.minecraft.world.level.storage.loot.LootTable;
+import net.minecraft.world.level.storage.loot.entries.AlternativesEntry;
+import net.minecraft.world.level.storage.loot.entries.EmptyLootItem;
+import net.minecraft.world.level.storage.loot.entries.EntryGroup;
 import net.minecraft.world.level.storage.loot.entries.LootItem;
 import net.minecraft.world.level.storage.loot.entries.LootPoolEntryContainer;
 import net.minecraft.world.level.storage.loot.entries.NestedLootTable;
+import net.minecraft.world.level.storage.loot.entries.SequentialEntry;
+import net.minecraft.world.level.storage.loot.entries.TagEntry;
 import net.minecraft.world.level.storage.loot.functions.LootItemFunction;
 import net.minecraft.world.level.storage.loot.parameters.LootContextParamSet;
 import net.minecraft.world.level.storage.loot.parameters.LootContextParamSets;
@@ -311,11 +319,23 @@ public final class FastLootServerPipeline {
         lootTables.forEach(serverRegistry::addLootTable);
         Set<ResourceLocation> referencedLootTables = collectReferencedLootTables(serverRegistry, lootTables, fakeLootTables);
 
+        boolean offloadLegacy = AlioptConfig.enableLegacyModifierOpt() && !lootModifiers.isEmpty();
+        LegacyLootModifierIndex.EntityIndex entityIndex = offloadLegacy
+                ? LegacyLootModifierIndex.EntityIndex.build(entityLootModifiers)
+                : null;
+
         ArrayList<PendingPage> pages = new ArrayList<>(lootTables.size() + 4096);
         long collectionStart = System.currentTimeMillis();
-        collectBlockPages(config, unprocessedLootTables, blockLootModifiers, lootTableLootModifiers, unboundedLootModifiers, pages);
-        collectEntityPages(serverRegistry, config, serverLevel, unprocessedLootTables, fakeLootTables, entityLootModifiers, lootTableLootModifiers, unboundedLootModifiers, !pageLootModifiers.isEmpty(), referencedLootTables, pages);
-        collectGameplayPages(config, unprocessedLootTables, lootTableLootModifiers, unboundedLootModifiers, pages);
+        if (offloadLegacy) {
+            // 将 BLOCK / LOOT_TABLE / UNBOUNDED 旧版修改器推迟到后台线程索引与匹配，仅在主线程按需处理 ENTITY 修改器
+            collectBlockPages(config, unprocessedLootTables, Collections.emptyList(), Collections.emptyList(), Collections.emptyList(), pages);
+            collectEntityPages(serverRegistry, config, serverLevel, unprocessedLootTables, fakeLootTables, entityLootModifiers, entityIndex, Collections.emptyList(), Collections.emptyList(), !pageLootModifiers.isEmpty(), referencedLootTables, pages);
+            collectGameplayPages(config, unprocessedLootTables, Collections.emptyList(), Collections.emptyList(), pages);
+        } else {
+            collectBlockPages(config, unprocessedLootTables, blockLootModifiers, lootTableLootModifiers, unboundedLootModifiers, pages);
+            collectEntityPages(serverRegistry, config, serverLevel, unprocessedLootTables, fakeLootTables, entityLootModifiers, null, lootTableLootModifiers, unboundedLootModifiers, !pageLootModifiers.isEmpty(), referencedLootTables, pages);
+            collectGameplayPages(config, unprocessedLootTables, lootTableLootModifiers, unboundedLootModifiers, pages);
+        }
         ALI_LOGGER.info("Collecting {} pages took {}ms", pages.size(), System.currentTimeMillis() - collectionStart);
 
         if (!AlioptConfig.skipUnregisteredTraderScan()) {
@@ -327,6 +347,11 @@ public final class FastLootServerPipeline {
                 pages,
                 fakeLootTables,
                 lootModifiers,
+                blockLootModifiers,
+                lootTableLootModifiers,
+                unboundedLootModifiers,
+                entityIndex,
+                offloadLegacy,
                 pageLootModifiers,
                 tradeNodes,
                 registryAccess,
@@ -414,6 +439,31 @@ public final class FastLootServerPipeline {
 
             if (isCancelled(gen)) {
                 return;
+            }
+
+            if (snap.offloadLegacy) {
+                long legacyBuildStart = System.currentTimeMillis();
+                LegacyLootModifierIndex.BlockIndex blockIndex = LegacyLootModifierIndex.BlockIndex.build(snap.blockLootModifiers);
+                LegacyLootModifierIndex.TableIndex tableIndex = LegacyLootModifierIndex.TableIndex.build(snap.lootTableLootModifiers);
+                long legacyBuildMs = System.currentTimeMillis() - legacyBuildStart;
+
+                long legacyMatchStart = System.currentTimeMillis();
+                resolveLegacyModifiers(snap.pages, blockIndex, tableIndex, snap.unboundedLootModifiers, gen);
+                if (isCancelled(gen)) {
+                    return;
+                }
+                long legacyMatchMs = System.currentTimeMillis() - legacyMatchStart;
+                if (AlioptConfig.enableDiagnosticTimingLog()) {
+                    LegacyLootModifierIndex.logStats(
+                            snap.entityIndex,
+                            blockIndex,
+                            tableIndex,
+                            snap.unboundedLootModifiers.size(),
+                            legacyBuildMs,
+                            legacyMatchMs
+                    );
+                    verifyLegacyBlockAndTableMatches(snap.pages, snap.blockLootModifiers, snap.lootTableLootModifiers, snap.unboundedLootModifiers);
+                }
             }
 
             long evaluationStart = System.currentTimeMillis();
@@ -654,6 +704,7 @@ public final class FastLootServerPipeline {
             Map<ResourceLocation, LootTable> lootTables,
             Map<ResourceLocation, LootTable> fakeLootTables,
             List<ILootModifier<?>> entityLootModifiers,
+            @Nullable LegacyLootModifierIndex.EntityIndex entityIndex,
             List<ILootModifier<?>> lootTableLootModifiers,
             List<ILootModifier<?>> unboundedLootModifiers,
             boolean hasPageLootModifiers,
@@ -714,15 +765,22 @@ public final class FastLootServerPipeline {
             List<ILootModifier<?>> mods;
             if (!hasEntityMods && !hasTableMods && !hasUnbounded) {
                 mods = Collections.emptyList();
+            } else if (entityIndex != null && !hasTableMods && !hasUnbounded) {
+                // 后台分流模式：主线程仅通过索引按需采样匹配 ENTITY 修改器，绝大多数未命中实体的页面跳过 Entity 创建
+                mods = entityIndex.matchPage(entityTypes, samples, FastLootServerPipeline::predicateModifier);
             } else {
                 ArrayList<ILootModifier<?>> matched = new ArrayList<>();
                 if (hasEntityMods) {
-                    List<Entity> sampled = samples.get();
-                    for (ILootModifier<?> m : entityLootModifiers) {
-                        for (int i = 0; i < sampled.size(); ++i) {
-                            if (predicateModifier(m, sampled.get(i))) {
-                                matched.add(m);
-                                break;
+                    if (entityIndex != null) {
+                        matched.addAll(entityIndex.matchPage(entityTypes, samples, FastLootServerPipeline::predicateModifier));
+                    } else {
+                        List<Entity> sampled = samples.get();
+                        for (ILootModifier<?> m : entityLootModifiers) {
+                            for (int i = 0; i < sampled.size(); ++i) {
+                                if (predicateModifier(m, sampled.get(i))) {
+                                    matched.add(m);
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1569,8 +1627,11 @@ public final class FastLootServerPipeline {
             return false;
         }
         List<IOperation> ops = c.operations;
+        boolean checkLootJs = AlioptConfig.enableLegacyModifierOpt();
         for (int i = 0; i < ops.size(); ++i) {
-            if (ops.get(i).predicate() == GlmOptimizationEngine.ALWAYS_TRUE_PREDICATE) {
+            IOperation op = ops.get(i);
+            if (op.predicate() == GlmOptimizationEngine.ALWAYS_TRUE_PREDICATE
+                    || (checkLootJs && LegacyLootModifierIndex.isLootJsAlwaysTrueAddOperation(c.source, op))) {
                 return true;
             }
         }
@@ -1581,8 +1642,11 @@ public final class FastLootServerPipeline {
         if (items.isEmpty()) {
             return !candidate.unbounded;
         }
+        List<IOperation> ops = candidate.operations;
+        if (ops.isEmpty()) {
+            return false;
+        }
         try {
-            List<IOperation> ops = candidate.operations;
             for (int i = 0; i < items.size(); ++i) {
                 ItemStack stack = items.get(i);
                 for (int j = 0; j < ops.size(); ++j) {
@@ -1596,6 +1660,176 @@ public final class FastLootServerPipeline {
             ALI_LOGGER.warn("Failed to evaluate loot modifier operation predicate: {}", e.getMessage(), e);
             return !candidate.unbounded;
         }
+    }
+
+    /**
+     * 在后台线程为所有页面补齐 BLOCK / LOOT_TABLE / UNBOUNDED 旧版修改器，严格保持原版顺序：
+     * 方块页：BLOCK -> LOOT_TABLE -> UNBOUNDED；实体页：ENTITY -> LOOT_TABLE -> UNBOUNDED；玩法页：LOOT_TABLE -> UNBOUNDED。
+     */
+    private static void resolveLegacyModifiers(
+            List<PendingPage> pages,
+            LegacyLootModifierIndex.BlockIndex blockIndex,
+            LegacyLootModifierIndex.TableIndex tableIndex,
+            List<ILootModifier<?>> unboundedLootModifiers,
+            long gen
+    ) {
+        boolean hasBlock = blockIndex.totalCount > 0;
+        boolean hasTable = tableIndex.totalCount > 0;
+        boolean hasUnbounded = !unboundedLootModifiers.isEmpty();
+        if (!hasBlock && !hasTable && !hasUnbounded) {
+            return;
+        }
+        ArrayList<ILootModifier<?>> scratch = new ArrayList<>(16);
+        for (int i = 0; i < pages.size(); ++i) {
+            if ((i & 1023) == 0 && isCancelled(gen)) {
+                return;
+            }
+            PendingPage pending = pages.get(i);
+            scratch.clear();
+            if (pending.kind == PageKind.BLOCK) {
+                if (hasBlock) {
+                    blockIndex.appendMatches(pending.page.blocks(), scratch, FastLootServerPipeline::predicateModifier);
+                }
+            } else if (pending.kind == PageKind.ENTITY && !pending.lootModifiers.isEmpty()) {
+                scratch.addAll(pending.lootModifiers);
+            }
+            if (hasTable) {
+                tableIndex.appendMatches(pending.page.tableId(), scratch, FastLootServerPipeline::predicateModifier);
+            }
+            if (hasUnbounded) {
+                scratch.addAll(unboundedLootModifiers);
+            }
+            if (!scratch.isEmpty()) {
+                pending.lootModifiers = new ArrayList<>(scratch);
+            }
+        }
+    }
+
+    /**
+     * 仅诊断模式启用：将索引得到的 BLOCK / LOOT_TABLE / UNBOUNDED 匹配结果与原版线性 predicate 逐页核对。
+     */
+    private static void verifyLegacyBlockAndTableMatches(
+            List<PendingPage> pages,
+            List<ILootModifier<?>> blockLootModifiers,
+            List<ILootModifier<?>> lootTableLootModifiers,
+            List<ILootModifier<?>> unboundedLootModifiers
+    ) {
+        long start = System.currentTimeMillis();
+        int diffs = 0;
+        ArrayList<ILootModifier<?>> expected = new ArrayList<>(16);
+        for (int pIdx = 0; pIdx < pages.size(); ++pIdx) {
+            PendingPage pending = pages.get(pIdx);
+            expected.clear();
+            if (pending.kind == PageKind.BLOCK) {
+                List<Block> blocks = pending.page.blocks();
+                for (int i = 0; i < blockLootModifiers.size(); ++i) {
+                    ILootModifier<?> m = blockLootModifiers.get(i);
+                    for (int b = 0; b < blocks.size(); ++b) {
+                        if (predicateModifier(m, blocks.get(b))) {
+                            expected.add(m);
+                            break;
+                        }
+                    }
+                }
+            } else if (pending.kind == PageKind.ENTITY) {
+                for (int i = 0; i < pending.lootModifiers.size(); ++i) {
+                    ILootModifier<?> m = pending.lootModifiers.get(i);
+                    if (m.getType() == ILootModifier.IType.ENTITY) {
+                        expected.add(m);
+                    }
+                }
+            }
+            ResourceLocation loc = pending.page.tableId();
+            for (int i = 0; i < lootTableLootModifiers.size(); ++i) {
+                ILootModifier<?> m = lootTableLootModifiers.get(i);
+                if (predicateModifier(m, loc)) {
+                    expected.add(m);
+                }
+            }
+            expected.addAll(unboundedLootModifiers);
+            if (!expected.equals(pending.lootModifiers)) {
+                ++diffs;
+                if (diffs <= 5) {
+                    Aliopt.LOGGER.warn(
+                            "[aliopt] LEGACY_DIFF on {} (kind={}): expected={}, actual={}",
+                            loc, pending.kind, expected.size(), pending.lootModifiers.size()
+                    );
+                }
+            }
+        }
+        Aliopt.LOGGER.info(
+                "[aliopt] Legacy ILootModifier verifier checked {} pages in {}ms: diffs={}",
+                pages.size(), System.currentTimeMillis() - start, diffs
+        );
+    }
+
+    /**
+     * 针对仅含原版标准条目（LootItem / EmptyLootItem / TagEntry / 组合条目）的战利品表直接提取物品列表，
+     * 避免在 filterByItems 阶段为最终会被跳过的默认方块表构建整棵 LootTableNode 与 TooltipNode 树。
+     * 遇到 NestedLootTable、DynamicLoot 或任意自定义模组条目时返回 false 并回退到原版 getPlainNode()。
+     */
+    private static boolean tryCollectSimpleTableItems(
+            AliServerRegistry serverRegistry,
+            LootTable lootTable,
+            List<ItemStack> out
+    ) {
+        LootTableAccessor tableAcc = (LootTableAccessor) (Object) lootTable;
+        List<LootPool> pools = tableAcc.aliopt$getPools();
+        List<LootItemFunction> tableFunctions = tableAcc.aliopt$getFunctions();
+        for (int i = 0; i < pools.size(); ++i) {
+            LootPoolAccessor poolAcc = (LootPoolAccessor) (Object) pools.get(i);
+            List<LootItemFunction> poolFunctions = poolAcc.aliopt$getFunctions();
+            List<LootPoolEntryContainer> entries = poolAcc.aliopt$getEntries();
+            if (!tryCollectSimpleEntries(serverRegistry, entries, tableFunctions, poolFunctions, out, 0)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean tryCollectSimpleEntries(
+            AliServerRegistry serverRegistry,
+            List<LootPoolEntryContainer> entries,
+            List<LootItemFunction> tableFunctions,
+            List<LootItemFunction> poolFunctions,
+            List<ItemStack> out,
+            int depth
+    ) {
+        if (depth > 16) {
+            return false;
+        }
+        for (int i = 0; i < entries.size(); ++i) {
+            LootPoolEntryContainer entry = entries.get(i);
+            Class<?> cls = entry.getClass();
+            if (cls == LootItem.class) {
+                ItemStack stack = ((LootItemAccessor) (Object) entry).aliopt$getItem().value().getDefaultInstance();
+                List<LootItemFunction> entryFunctions = ((LootPoolSingletonAccessor) (Object) entry).aliopt$getFunctions();
+                if (!tableFunctions.isEmpty()) {
+                    stack = TooltipUtils.getItemStack(serverRegistry, stack, tableFunctions);
+                }
+                if (!poolFunctions.isEmpty()) {
+                    stack = TooltipUtils.getItemStack(serverRegistry, stack, poolFunctions);
+                }
+                if (!entryFunctions.isEmpty()) {
+                    stack = TooltipUtils.getItemStack(serverRegistry, stack, entryFunctions);
+                }
+                if (!stack.isEmpty()) {
+                    out.add(stack);
+                }
+            } else if (cls == EmptyLootItem.class) {
+                // 空条目不产出任何物品
+            } else if (cls == TagEntry.class) {
+                out.addAll(ParseOptHelper.resolveTagToStacks(((TagEntryAccessor) (Object) entry).aliopt$getTag()));
+            } else if (cls == AlternativesEntry.class || cls == EntryGroup.class || cls == SequentialEntry.class) {
+                List<LootPoolEntryContainer> children = ((CompositeEntryBaseAccessor) (Object) entry).aliopt$getChildren();
+                if (!tryCollectSimpleEntries(serverRegistry, children, tableFunctions, poolFunctions, out, depth + 1)) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static void collectItemsInto(IDataNode node, List<ItemStack> out) {
@@ -1673,6 +1907,11 @@ public final class FastLootServerPipeline {
             List<PendingPage> pages,
             Map<ResourceLocation, LootTable> fakeLootTables,
             List<ILootModifier<?>> lootModifiers,
+            List<ILootModifier<?>> blockLootModifiers,
+            List<ILootModifier<?>> lootTableLootModifiers,
+            List<ILootModifier<?>> unboundedLootModifiers,
+            @Nullable LegacyLootModifierIndex.EntityIndex entityIndex,
+            boolean offloadLegacy,
             List<IPageLootModifier> pageLootModifiers,
             Map<ResourceLocation, IDataNode> tradeNodes,
             RegistryAccess registryAccess,
@@ -1687,7 +1926,7 @@ public final class FastLootServerPipeline {
         final LootPage page;
         @Nullable
         final LootTable lootTable;
-        final List<ILootModifier<?>> lootModifiers;
+        List<ILootModifier<?>> lootModifiers;
         @Nullable
         final EntityLootTableResolver.PageReason reason;
         final List<MatchedModifier> boundLootModifiers = new ArrayList<>();
@@ -1754,10 +1993,18 @@ public final class FastLootServerPipeline {
                 ArrayList<ItemStack> collected = new ArrayList<>();
                 try {
                     if (this.lootTable != null) {
-                        collectItemsInto(this.getPlainNode(), collected);
+                        if (this.plainNode != null) {
+                            collectItemsInto(this.plainNode, collected);
+                        } else if (!AlioptConfig.enablePageCollectionOpt()
+                                || !tryCollectSimpleTableItems(this.serverRegistry, this.lootTable, collected)) {
+                            collected.clear();
+                            collectItemsInto(this.getPlainNode(), collected);
+                        }
                     }
-                    for (IDataNode node : this.getFakePools()) {
-                        collectItemsInto(node, collected);
+                    if (this.fakeLootTables.containsKey(this.location)) {
+                        for (IDataNode node : this.getFakePools()) {
+                            collectItemsInto(node, collected);
+                        }
                     }
                 } catch (Throwable e) {
                     ALI_LOGGER.warn("Failed to collect items of loot table {} with error {}", this.location, e.getMessage(), e);

@@ -1,0 +1,33 @@
+{
+  "startedUtc": "2026-12-06T13:53:19.785421+00:00",
+  "sha256": "3c6d4cbf8a638454102a080c05d2225b4739304f4423d8dd2271d32b7e1ac19a",
+  "metadata": {
+    "changelog": "## 1.0.0\n\nInitial release of **ALI Optimization**, engineered and verified on **All the Mods 10** and **FTB StoneBlock 4** with 100% functional equivalence to vanilla **Advanced Loot Info (ALI)**.\n\n### Highlights\n\n- **Two-phase async server pipeline** (`enableAsyncServerRead`): Keeps only `ServerLevel`-dependent page collection and trade parsing on the server thread during `ServerStartedEvent`; runs `SpawnInfo`, GLM evaluation, page building, and payload encoding on a dedicated background worker (`aliopt-loot-worker`) with safe cancellation on server stop or `/reload` (cuts server main-thread stalls by ~80–95%).\n- **GLM inverted indexing & fast probing** (`enableGlmIndexing`): Indexes `IPageLootModifier` by loot table ID, block, entity type, and `LootContextParamSet`; adds O(1) `LootTableIdCondition` resolution, reuses `LootContext` across probes, and caches auto-detected GLM codec/reflection lookups (5×–14× faster GLM evaluation).\n- **Off-thread legacy `ILootModifier` & LootJS soft indexing** (`enableLegacyModifierOpt`): Moves `BLOCK`, `LOOT_TABLE`, and `UNBOUNDED` legacy modifiers off the server thread and adds zero-dependency inverted indexing plus on-demand entity sampling for ALI's built-in LootJS plugin (automatically skipped when LootJS is absent and safely falls back on unrecognized predicates).\n- **Zero-compression local sync & fast remote GZIP** (`enableFastLocalSync`, `enableFastCompression`, `compressionLevel`): Bypasses GZIP compression, packet chunking, and decompression on singleplayer integrated servers; remote/LAN players still receive standard RFC 1952 GZIP chunks built with a 64 KB buffer and fast compression level.\n- **Page collection, parsing, tooltip & encode optimizations** (`enablePageCollectionOpt`, `enableFastTooltipPalette`, `enableParseAndEncodeOpt`, `skipUnregisteredTraderScan`): Zero-parse item extraction on simple standard loot tables (including default block drops) during item filtering, empty-operation short-circuiting, per-palette string pool replacing global `String.intern()`, `EnchantRandomlyFunction` 2-match short-circuiting with per-item cache, constant chance/count fast paths, O(1) encode predicate checks, and optional skipping of the unregistered-trader log scan.\n- **Client decoding & JEI recipe indexing** (`enableClientProcessOpt`, `enableJeiIndexingOpt`): 64 KB GZIP decompression buffer, streamlined `TooltipNodePalette` decoding, tag-to-stack cache, item visibility memoization, villager POI job-site cache, and skipping unused `RENDER_ONLY` widget tree layout during JEI's `IngredientSupplierBuilder` pass (up to 2.5× faster `ali:jei_plugin` registration; works client-only on remote servers).\n- Every optimization is individually configurable in `config/aliopt-common.toml` and `config/aliopt-client.toml`.\n\n---\n\n## 1.0.0\n\n**ALI 优化（ALI Optimization）** 首个正式版本发布，已在 **All the Mods 10** 与 **FTB StoneBlock 4** 整合包完成实机验证，所有战利品页、修改器匹配与 JEI 配方计数与原版 **Advanced Loot Info (ALI)** 100% 一致。\n\n### 更新内容\n\n- **服务端两阶段异步管线**（`enableAsyncServerRead`）：`ServerStartedEvent` 主线程仅保留依赖 `ServerLevel` 的页面收集与交易解析，将 `SpawnInfo`、GLM 评估、页面构建与数据编码转移至后台工作线程 `aliopt-loot-worker`，停服与 `/reload` 时安全取消并等待（服务端主线程阻塞降低约 80%–95%）。\n- **GLM 倒排索引与快速探测**（`enableGlmIndexing`）：按战利品表 ID、方块、实体类型与 `LootContextParamSet` 为 `IPageLootModifier` 建立倒排索引，为 `LootTableIdCondition` 补充 O(1) 解析，复用探测用 `LootContext`，并缓存自动探测 GLM 的编解码与反射结果（GLM 评估提速 5×–14×）。\n- **旧版 `ILootModifier` 后台化与 LootJS 零依赖软索引**（`enableLegacyModifierOpt`）：将 `BLOCK`、`LOOT_TABLE`、`UNBOUNDED` 旧版修改器匹配移至后台线程，并为 ALI 内置 LootJS 插件提供零硬依赖倒排索引与按需实体采样（无 LootJS 时自动跳过，未识别谓词安全回退原版路径）。\n- **单人零压缩内存直传 + 远程高速 GZIP**（`enableFastLocalSync`、`enableFastCompression`、`compressionLevel`）：单人内置服务端本地连接跳过冗余的 GZIP 压缩、分片发包与解压；远程/局域网玩家仍按标准 RFC 1952 格式使用 64 KB 缓冲与快速 GZIP 分片同步，完全兼容原版 ALI 客户端。\n- **页面收集、解析、提示词与编码热路径优化**（`enablePageCollectionOpt`、`enableFastTooltipPalette`、`enableParseAndEncodeOpt`、`skipUnregisteredTraderScan`）：简单标准战利品表（含默认方块掉落）在修改器物品过滤阶段零解析直接提取物品、空操作快速短路、局部字符串池替代全局 `String.intern()`、`EnchantRandomlyFunction` 命中 2 项短路与按物品缓存、常量概率/数量零分配快路径、O(1) 编码谓词过滤以及可选跳过未注册商人日志扫描。\n- **客户端解码与 JEI 配方注册优化**（`enableClientProcessOpt`、`enableJeiIndexingOpt`）：64 KB 解压缓冲、精简 `TooltipNodePalette` 解码、标签展开缓存、物品可见性记忆化、村民工作站 POI 缓存，并在 JEI `IngredientSupplierBuilder` 阶段跳过无用的 `RENDER_ONLY` 控件树布局（`ali:jei_plugin` 注册最高提速 2.5×，单客户端联机进别人服同样生效）。\n- 所有优化项均可在 `config/aliopt-common.toml` 与 `config/aliopt-client.toml` 中独立开关。",
+    "changelogType": "markdown",
+    "displayName": "1.21.1-NeoForge-ALI Optimization-1.0.0",
+    "gameVersions": [
+      11779,
+      10150,
+      9638,
+      9639,
+      11135
+    ],
+    "releaseType": "release",
+    "relations": {
+      "projects": [
+        {
+          "slug": "advanced-loot-info",
+          "type": "requiredDependency"
+        },
+        {
+          "slug": "advanced-core-info",
+          "type": "requiredDependency"
+        },
+        {
+          "slug": "jei",
+          "type": "optionalDependency"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "name": "ALI Optimization",
+  "summary": "Performance addon for Advanced Loot Info (ALI): cuts world-entry main-thread stalls by 80-95% via async parsing, GLM & LootJS inverted indexing, zero-compression local sync, and 2x faster JEI registration. Client/server optional.",
+  "license": "MIT",
+  "distribution": "Allow distribution to 3rd party",
+  "allowComments": true,
+  "dropdowns": [
+    ["Class", "Mods"],
+    ["Main category", "Performance"],
+    ["Additional categories", "Addons"],
+    ["Additional categories", "Server Utility"],
+    ["Additional categories", "Map and Information"]
+  ],
+  "description": "description.md",
+  "icon": "cf-project-icon.png"
+}

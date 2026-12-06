@@ -10,6 +10,7 @@ public final class AlioptConfig {
     public static final ModConfigSpec CLIENT_SPEC;
 
     private static final ModConfigSpec.BooleanValue ENABLE_GLM_INDEXING;
+    private static final ModConfigSpec.BooleanValue ENABLE_LEGACY_MODIFIER_OPT;
     private static final ModConfigSpec.BooleanValue ENABLE_ASYNC_SERVER_READ;
     private static final ModConfigSpec.BooleanValue ENABLE_FAST_LOCAL_SYNC;
     private static final ModConfigSpec.BooleanValue ENABLE_FAST_COMPRESSION;
@@ -34,6 +35,13 @@ public final class AlioptConfig {
                         "Enable inverted indexing for Global Loot Modifiers (GLM), fast LootTableId resolution, and ParamSet-pure condition caching to avoid O(pages * GLMs) probing."
                 )
                 .define("enableGlmIndexing", true);
+
+        ENABLE_LEGACY_MODIFIER_OPT = common
+                .comment(
+                        "将旧版 ILootModifier（BLOCK/LOOT_TABLE/UNBOUNDED）匹配移至后台线程，并为 ALI 内置 LootJS 插件提供零依赖倒排索引与按需实体采样（无 LootJS 时自动跳过，反射异常时安全回退）。",
+                        "Move legacy ILootModifier (BLOCK/LOOT_TABLE/UNBOUNDED) matching off the server thread and enable zero-dependency inverted indexing plus on-demand entity sampling for ALI's built-in LootJS plugin (automatically skipped when LootJS is absent and safely falls back on reflection failure)."
+                )
+                .define("enableLegacyModifierOpt", true);
 
         ENABLE_ASYNC_SERVER_READ = common
                 .comment(
@@ -126,6 +134,10 @@ public final class AlioptConfig {
 
     public static boolean enableGlmIndexing() {
         return readBool(ENABLE_GLM_INDEXING, true);
+    }
+
+    public static boolean enableLegacyModifierOpt() {
+        return readBool(ENABLE_LEGACY_MODIFIER_OPT, true);
     }
 
     public static boolean enableAsyncServerRead() {
