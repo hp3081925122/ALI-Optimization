@@ -1,0 +1,1770 @@
+package com.hp.aliopt.opt;
+
+import com.google.common.base.Suppliers;
+import com.hp.aliopt.Aliopt;
+import com.hp.aliopt.config.AlioptConfig;
+import com.hp.aliopt.mixin.accessor.AbstractServerAccessor;
+import com.hp.aliopt.mixin.accessor.LootItemAccessor;
+import com.hp.aliopt.mixin.accessor.LootPoolAccessor;
+import com.hp.aliopt.mixin.accessor.LootPoolEntryAccessor;
+import com.hp.aliopt.mixin.accessor.LootPoolSingletonAccessor;
+import com.hp.aliopt.mixin.accessor.LootTableAccessor;
+import com.hp.aliopt.mixin.accessor.NestedLootTableAccessor;
+import com.yanny.aci.CommonLogUtils;
+import com.yanny.aci.api.NumberExpr;
+import com.yanny.aci.network.NetworkUtils;
+import com.yanny.aci.spawn.SpawnInfo;
+import com.yanny.aci.tooltip.TooltipBuilder;
+import com.yanny.aci.tooltip.TooltipContext;
+import com.yanny.aci.tooltip.TooltipNode;
+import com.yanny.ali.Utils;
+import com.yanny.ali.api.IDataNode;
+import com.yanny.ali.api.IItemNode;
+import com.yanny.ali.api.ILootModifier;
+import com.yanny.ali.api.IOperation;
+import com.yanny.ali.api.ListNode;
+import com.yanny.ali.configuration.AliConfig;
+import com.yanny.ali.configuration.BlockLootCategory;
+import com.yanny.ali.configuration.EntityLootCategory;
+import com.yanny.ali.configuration.GameplayLootCategory;
+import com.yanny.ali.configuration.TradeLootCategory;
+import com.yanny.ali.language.Lang;
+import com.yanny.ali.manager.AliCommonRegistry;
+import com.yanny.ali.manager.AliServerRegistry;
+import com.yanny.ali.manager.PluginManager;
+import com.yanny.ali.network.AbstractServer;
+import com.yanny.ali.network.DoneMessage;
+import com.yanny.ali.network.LootDataChunkMessage;
+import com.yanny.ali.network.StartMessage;
+import com.yanny.ali.platform.Services;
+import com.yanny.ali.plugin.common.EntityLootTableResolver;
+import com.yanny.ali.plugin.common.NodeUtils;
+import com.yanny.ali.plugin.common.TraderDetector;
+import com.yanny.ali.plugin.common.nodes.EntityLootTableNode;
+import com.yanny.ali.plugin.common.nodes.LootTableNode;
+import com.yanny.ali.plugin.common.trades.TradeNode;
+import com.yanny.ali.plugin.glm.IPageLootModifier;
+import com.yanny.ali.plugin.glm.LootPage;
+import com.yanny.ali.plugin.glm.Match;
+import com.yanny.ali.plugin.glm.PageMatch;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import net.minecraft.core.HolderGetter;
+import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.network.RegistryFriendlyByteBuf;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.ReloadableServerRegistries;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.ai.attributes.DefaultAttributes;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.storage.loot.BuiltInLootTables;
+import net.minecraft.world.level.storage.loot.LootPool;
+import net.minecraft.world.level.storage.loot.LootTable;
+import net.minecraft.world.level.storage.loot.entries.LootItem;
+import net.minecraft.world.level.storage.loot.entries.LootPoolEntryContainer;
+import net.minecraft.world.level.storage.loot.entries.NestedLootTable;
+import net.minecraft.world.level.storage.loot.functions.LootItemFunction;
+import net.minecraft.world.level.storage.loot.parameters.LootContextParamSet;
+import net.minecraft.world.level.storage.loot.parameters.LootContextParamSets;
+import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
+import net.minecraft.world.level.storage.loot.providers.number.ConstantValue;
+import net.minecraft.world.level.storage.loot.providers.number.NumberProvider;
+import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
+import org.slf4j.Logger;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
+
+/**
+ * 优化后的服务端战利品解析与同步管线：
+ * - 第一阶段（服务端主线程，约百毫秒级）：采集战利品表、实体页、未注册商人检测与交易解析（涉及 ServerLevel / Entity.create）。
+ * - 第二阶段（可选后台单线程异步执行）：SpawnInfo、GLM 倒排索引评估、页面节点构建、编码与压缩/本地直传打包。
+ * - 同步阶段：若后台尚未完成则无阻塞挂起回调，单人内存连接优先零压缩直传，远程/局域网玩家按需兼容分片发送。
+ */
+public final class FastLootServerPipeline {
+    private static final Logger ALI_LOGGER = CommonLogUtils.getLogger("ali");
+    private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "aliopt-loot-worker");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private static final AtomicLong GENERATION = new AtomicLong(0L);
+    private static final Object CHUNK_LOCK = new Object();
+
+    private static volatile @Nullable CompletableFuture<Void> currentBuildFuture;
+    private static volatile byte @Nullable [] localRawPayload;
+    private static volatile long localRawGeneration = -1L;
+
+    private FastLootServerPipeline() {
+    }
+
+    /**
+     * 取消并等待正在执行的后台构建任务（在停服或 /reload 清理 AliServerRegistry 前必须调用）。
+     */
+    public static void cancelAndAwait() {
+        GENERATION.incrementAndGet();
+        localRawPayload = null;
+        localRawGeneration = -1L;
+        CompletableFuture<Void> future = currentBuildFuture;
+        if (future != null && !future.isDone()) {
+            try {
+                future.get(15L, TimeUnit.SECONDS);
+            } catch (Throwable e) {
+                Aliopt.LOGGER.warn("[aliopt] Interrupted or timed out while awaiting background loot worker: {}", e.getMessage());
+            }
+        }
+        currentBuildFuture = null;
+    }
+
+    /**
+     * 替代 AbstractServer.readLootTables(Holder) 的入口。
+     */
+    public static void readLootTables(AbstractServer server, ReloadableServerRegistries.Holder manager) {
+        cancelAndAwait();
+        long gen = GENERATION.incrementAndGet();
+        AliServerRegistry serverRegistry = PluginManager.getInstance().serverRegistry;
+        if (serverRegistry == null) {
+            return;
+        }
+
+        long totalStart = System.currentTimeMillis();
+        ALI_LOGGER.info("Started reading loot info");
+
+        AliConfig config = PluginManager.getInstance().commonRegistry.getConfiguration();
+        ServerLevel serverLevel = serverRegistry.getServerLevel();
+        RegistryAccess registryAccess = serverLevel.registryAccess();
+        HolderGetter.Provider lootLookup = manager.lookup();
+        boolean isDedicated = serverLevel.getServer().isDedicatedServer();
+
+        List<LootDataChunkMessage> chunks = ((AbstractServerAccessor) (Object) server).aliopt$getChunks();
+        synchronized (CHUNK_LOCK) {
+            chunks.clear();
+        }
+        localRawPayload = null;
+        localRawGeneration = -1L;
+
+        // ==================== 第一阶段：服务端主线程同步准备 ====================
+        PhaseOneSnapshot snapshot;
+        TooltipContext.setPalette(serverRegistry.getTooltipCache());
+        try {
+            snapshot = runServerThreadPhase(server, manager, serverRegistry, config, serverLevel, registryAccess, lootLookup, isDedicated, totalStart);
+        } catch (Throwable t) {
+            server.getFakeLootDataManager().clearLootTables();
+            serverRegistry.clearCaches();
+            TooltipContext.clearPalette();
+            throw t;
+        } finally {
+            TooltipContext.clearPalette();
+        }
+
+        long phase1Elapsed = System.currentTimeMillis() - totalStart;
+        if (AlioptConfig.enableDiagnosticTimingLog()) {
+            Aliopt.LOGGER.info(
+                    "[aliopt] Server phase1 (main thread) finished in {}ms (pages={}, trades={}, async={})",
+                    phase1Elapsed, snapshot.pages.size(), snapshot.tradeNodes.size(), AlioptConfig.enableAsyncServerRead()
+            );
+        }
+
+        // ==================== 第二阶段：纯数据计算（后台异步或同步直跑） ====================
+        if (AlioptConfig.enableAsyncServerRead()) {
+            CompletableFuture<Void> future = CompletableFuture.runAsync(
+                    () -> runWorkerPhase(server, serverRegistry, config, snapshot, gen),
+                    WORKER
+            );
+            currentBuildFuture = future;
+        } else {
+            runWorkerPhase(server, serverRegistry, config, snapshot, gen);
+        }
+    }
+
+    /**
+     * 替代 AbstractServer.syncLootTables(Player) 的入口。
+     */
+    public static void syncLootTables(AbstractServer server, Player player) {
+        if (!(player instanceof ServerPlayer serverPlayer)) {
+            return;
+        }
+        long gen = GENERATION.get();
+        CompletableFuture<Void> pending = currentBuildFuture;
+        if (pending != null && !pending.isDone()) {
+            MinecraftServer mcServer = serverPlayer.server;
+            if (AlioptConfig.enableDiagnosticTimingLog()) {
+                Aliopt.LOGGER.info("[aliopt] Loot build still in progress when {} requested sync, deferring send without blocking server thread", serverPlayer.getScoreboardName());
+            }
+            pending.whenCompleteAsync((ignored, err) -> {
+                if (err != null) {
+                    Aliopt.LOGGER.warn("[aliopt] Background loot build failed before sync: {}", err.getMessage(), err);
+                    return;
+                }
+                if (gen != GENERATION.get() || serverPlayer.hasDisconnected()) {
+                    return;
+                }
+                deliverToPlayer(server, serverPlayer, gen);
+            }, mcServer);
+            return;
+        }
+        deliverToPlayer(server, serverPlayer, gen);
+    }
+
+    private static void deliverToPlayer(AbstractServer server, ServerPlayer serverPlayer, long gen) {
+        // 单人内置服务端本地内存连接：直接将未压缩原始数据写入本地 AliClientRegistry，零分片零压缩
+        byte[] raw = localRawPayload;
+        if (AlioptConfig.enableFastLocalSync()
+                && raw != null
+                && localRawGeneration == gen
+                && serverPlayer.connection.getConnection().isMemoryConnection()) {
+            if (LocalSyncBridge.tryDeliverToLocalClient(raw)) {
+                ALI_LOGGER.info("Started syncing loot info to {}", serverPlayer.getScoreboardName());
+                ALI_LOGGER.info("Finished syncing loot info to {}", serverPlayer.getScoreboardName());
+                if (AlioptConfig.enableDiagnosticTimingLog()) {
+                    Aliopt.LOGGER.info("[aliopt] Delivered {} bytes via fast local memory handoff to {}", raw.length, serverPlayer.getScoreboardName());
+                }
+                return;
+            }
+        }
+
+        // 远程/局域网玩家或回退路径：按需惰性压缩为标准 GZIP 分片后按原版 ALI 协议发送
+        AbstractServerAccessor accessor = (AbstractServerAccessor) (Object) server;
+        List<LootDataChunkMessage> chunks = accessor.aliopt$getChunks();
+        List<LootDataChunkMessage> chunksSnapshot;
+        synchronized (CHUNK_LOCK) {
+            if (chunks.isEmpty() && raw != null && localRawGeneration == gen) {
+                FastCompressionUtils.compressLocalRawToChunks("ali", raw, (i, data) -> chunks.add(new LootDataChunkMessage(i, data)));
+            }
+            chunksSnapshot = List.copyOf(chunks);
+        }
+
+        ALI_LOGGER.info("Started syncing loot info to {}", serverPlayer.getScoreboardName());
+        accessor.aliopt$sendStartMessage(serverPlayer, new StartMessage(chunksSnapshot.size()));
+        for (LootDataChunkMessage message : chunksSnapshot) {
+            try {
+                accessor.aliopt$sendLootDataChunkMessage(serverPlayer, message);
+            } catch (Throwable e) {
+                ALI_LOGGER.warn("Failed to send message with error: {}", e.getMessage(), e);
+            }
+        }
+        accessor.aliopt$sendDoneMessage(serverPlayer, new DoneMessage());
+        ALI_LOGGER.info("Finished syncing loot info to {}", serverPlayer.getScoreboardName());
+    }
+
+    private static PhaseOneSnapshot runServerThreadPhase(
+            AbstractServer server,
+            ReloadableServerRegistries.Holder manager,
+            AliServerRegistry serverRegistry,
+            AliConfig config,
+            ServerLevel serverLevel,
+            RegistryAccess registryAccess,
+            HolderGetter.Provider lootLookup,
+            boolean isDedicated,
+            long totalStart
+    ) {
+        Map<ResourceLocation, LootTable> lootTables = collectLootTables(manager);
+        HashMap<ResourceLocation, LootTable> unprocessedLootTables = new HashMap<>(lootTables);
+        HashMap<ResourceLocation, LootTable> fakeLootTables = new HashMap<>(server.getFakeLootDataManager().getLootTables());
+
+        List<ILootModifier<?>> lootModifiers = serverRegistry.getLootModifiers();
+        List<IPageLootModifier> pageLootModifiers = serverRegistry.getPageLootModifiers();
+        List<ILootModifier<?>> blockLootModifiers = new ArrayList<>();
+        List<ILootModifier<?>> entityLootModifiers = new ArrayList<>();
+        List<ILootModifier<?>> lootTableLootModifiers = new ArrayList<>();
+        List<ILootModifier<?>> unboundedLootModifiers = new ArrayList<>();
+        for (ILootModifier<?> modifier : lootModifiers) {
+            ILootModifier.IType type = modifier.getType();
+            if (type == ILootModifier.IType.BLOCK) {
+                blockLootModifiers.add(modifier);
+            } else if (type == ILootModifier.IType.ENTITY) {
+                entityLootModifiers.add(modifier);
+            } else if (type == ILootModifier.IType.LOOT_TABLE) {
+                lootTableLootModifiers.add(modifier);
+            } else if (type == ILootModifier.IType.UNBOUNDED) {
+                unboundedLootModifiers.add(modifier);
+            }
+        }
+
+        lootTables.forEach(serverRegistry::addLootTable);
+        Set<ResourceLocation> referencedLootTables = collectReferencedLootTables(serverRegistry, lootTables, fakeLootTables);
+
+        ArrayList<PendingPage> pages = new ArrayList<>(lootTables.size() + 4096);
+        long collectionStart = System.currentTimeMillis();
+        collectBlockPages(config, unprocessedLootTables, blockLootModifiers, lootTableLootModifiers, unboundedLootModifiers, pages);
+        collectEntityPages(serverRegistry, config, serverLevel, unprocessedLootTables, fakeLootTables, entityLootModifiers, lootTableLootModifiers, unboundedLootModifiers, !pageLootModifiers.isEmpty(), referencedLootTables, pages);
+        collectGameplayPages(config, unprocessedLootTables, lootTableLootModifiers, unboundedLootModifiers, pages);
+        ALI_LOGGER.info("Collecting {} pages took {}ms", pages.size(), System.currentTimeMillis() - collectionStart);
+
+        if (!AlioptConfig.skipUnregisteredTraderScan()) {
+            logUnregisteredTraders(serverRegistry, config, serverLevel);
+        }
+        HashMap<ResourceLocation, IDataNode> tradeNodes = new HashMap<>(processTrades(serverRegistry, config));
+
+        return new PhaseOneSnapshot(
+                pages,
+                fakeLootTables,
+                lootModifiers,
+                pageLootModifiers,
+                tradeNodes,
+                registryAccess,
+                lootLookup,
+                isDedicated,
+                totalStart
+        );
+    }
+
+    private static void runWorkerPhase(
+            AbstractServer server,
+            AliServerRegistry serverRegistry,
+            AliConfig config,
+            PhaseOneSnapshot snap,
+            long gen
+    ) {
+        TooltipContext.setPalette(serverRegistry.getTooltipCache());
+        ParseOptHelper.beginTagCache();
+        GlmOptimizationEngine.FastPageProbe fastProbe = null;
+        try {
+            if (isCancelled(gen)) {
+                return;
+            }
+
+            SpawnInfo spawnInfo = null;
+            if (!config.spawnInfo.isDisabled()) {
+                long spawnInfoStart = System.currentTimeMillis();
+                spawnInfo = new SpawnInfo(
+                        "ali",
+                        snap.registryAccess,
+                        Services.getPlatform()::getStructureSettings,
+                        config.spawnInfo,
+                        config.showInGameNames
+                );
+                if (config.logMoreStatistics || AlioptConfig.enableDiagnosticTimingLog()) {
+                    ALI_LOGGER.info("Collecting mob spawns took {}ms", System.currentTimeMillis() - spawnInfoStart);
+                }
+            }
+
+            if (isCancelled(gen)) {
+                return;
+            }
+
+            Set<Object> attachedLootModifiers = Collections.newSetFromMap(new IdentityHashMap<>());
+            List<IPageLootModifier> pageLootModifiers = snap.pageLootModifiers;
+            List<IPageLootModifier> lazyLootModifiers;
+            List<IPageLootModifier> eagerLootModifiers;
+            if (config.showUnboundedGlobalLootModifiers) {
+                lazyLootModifiers = List.of();
+                eagerLootModifiers = pageLootModifiers;
+            } else {
+                ArrayList<IPageLootModifier> lazy = new ArrayList<>();
+                ArrayList<IPageLootModifier> eager = new ArrayList<>();
+                for (IPageLootModifier m : pageLootModifiers) {
+                    if (m.isAutoDetected()) {
+                        lazy.add(m);
+                    } else {
+                        eager.add(m);
+                    }
+                }
+                lazyLootModifiers = lazy;
+                eagerLootModifiers = eager;
+            }
+
+            Set<LootContextParamSet> allParamSets = Collections.newSetFromMap(new IdentityHashMap<>());
+            for (PendingPage p : snap.pages) {
+                allParamSets.add(p.page.paramSet());
+            }
+
+            GlmOptimizationEngine.GlmIndex eagerIndex = null;
+            GlmOptimizationEngine.GlmIndex lazyIndex = null;
+            if (AlioptConfig.enableGlmIndexing() && !pageLootModifiers.isEmpty()) {
+                long indexStart = System.currentTimeMillis();
+                fastProbe = GlmOptimizationEngine.bindProbe(serverRegistry, snap.lootLookup, allParamSets);
+                if (!eagerLootModifiers.isEmpty()) {
+                    eagerIndex = GlmOptimizationEngine.buildIndex(serverRegistry, eagerLootModifiers, allParamSets, fastProbe, !config.showUnboundedGlobalLootModifiers);
+                }
+                if (!lazyLootModifiers.isEmpty()) {
+                    lazyIndex = GlmOptimizationEngine.buildIndex(serverRegistry, lazyLootModifiers, allParamSets, fastProbe, true);
+                }
+                if (AlioptConfig.enableDiagnosticTimingLog()) {
+                    Aliopt.LOGGER.info("[aliopt] GLM index build took {}ms", System.currentTimeMillis() - indexStart);
+                }
+            }
+
+            if (isCancelled(gen)) {
+                return;
+            }
+
+            long evaluationStart = System.currentTimeMillis();
+            Set<IPageLootModifier> boundLootModifiers = evaluatePages(config, snap.pages, eagerLootModifiers, eagerIndex, gen);
+            if (isCancelled(gen)) {
+                return;
+            }
+            ALI_LOGGER.info("Evaluating {} global loot modifiers against {} pages took {}ms",
+                    eagerLootModifiers.size(), snap.pages.size(), System.currentTimeMillis() - evaluationStart);
+
+            long buildStart = System.currentTimeMillis();
+            Map<ResourceLocation, IDataNode> lootNodes = buildPages(
+                    serverRegistry, config, spawnInfo, snap.pages, snap.fakeLootTables,
+                    pageLootModifiers, lazyLootModifiers, lazyIndex, boundLootModifiers, attachedLootModifiers, gen
+            );
+            if (isCancelled(gen)) {
+                return;
+            }
+            ALI_LOGGER.info("Building {} pages took {}ms", snap.pages.size(), System.currentTimeMillis() - buildStart);
+
+            int totalLootModifiers = snap.lootModifiers.size() + pageLootModifiers.size();
+            if (totalLootModifiers > attachedLootModifiers.size()) {
+                ALI_LOGGER.info("{} of {} loot modifiers ended up on no page", totalLootModifiers - attachedLootModifiers.size(), totalLootModifiers);
+            }
+
+            lootNodes = removeEmptyLootTable(serverRegistry, lootNodes);
+            if (config.showEntitiesWithoutLoot && spawnInfo != null) {
+                addEntitiesWithoutLoot(config, spawnInfo, lootNodes);
+            }
+
+            if (isCancelled(gen)) {
+                return;
+            }
+
+            ALI_LOGGER.info("Processing {} loot tables, {} fake loot tables and {} trades took {}ms",
+                    lootNodes.size(), snap.fakeLootTables.size(), snap.tradeNodes.size(), System.currentTimeMillis() - snap.totalStart);
+
+            long encodeStart = System.currentTimeMillis();
+            boolean diagEncode = AlioptConfig.enableDiagnosticTimingLog();
+            ByteBuf rawBuf = Unpooled.buffer(2 * 1024 * 1024);
+            RegistryFriendlyByteBuf buf = new RegistryFriendlyByteBuf(rawBuf, snap.registryAccess);
+            long enc0 = diagEncode ? System.nanoTime() : 0L;
+            serverRegistry.getTooltipCache().encode(serverRegistry, buf);
+            long enc1 = diagEncode ? System.nanoTime() : 0L;
+            int lootBufStart = rawBuf.writerIndex();
+            writeLootData(serverRegistry, buf, lootNodes);
+            long enc2 = diagEncode ? System.nanoTime() : 0L;
+            int tradeBufStart = rawBuf.writerIndex();
+            NetworkUtils.writeMapData("ali", serverRegistry, buf, snap.tradeNodes);
+            long enc3 = diagEncode ? System.nanoTime() : 0L;
+            long encodeElapsed = System.currentTimeMillis() - encodeStart;
+            if (diagEncode) {
+                Aliopt.LOGGER.info(
+                        "[aliopt] Encode breakdown: tooltip={}ms ({} bytes), loot={}ms ({} bytes), trades={}ms ({} bytes)",
+                        String.format("%.1f", (enc1 - enc0) / 1_000_000.0), lootBufStart,
+                        String.format("%.1f", (enc2 - enc1) / 1_000_000.0), tradeBufStart - lootBufStart,
+                        String.format("%.1f", (enc3 - enc2) / 1_000_000.0), rawBuf.writerIndex() - tradeBufStart
+                );
+            }
+
+            if (isCancelled(gen)) {
+                rawBuf.release();
+                return;
+            }
+
+            long compressStart = System.currentTimeMillis();
+            if (!snap.isDedicated && AlioptConfig.enableFastLocalSync()) {
+                byte[] packed = FastCompressionUtils.packLocalRawPayload(rawBuf);
+                localRawPayload = packed;
+                localRawGeneration = gen;
+                if (AlioptConfig.enableDiagnosticTimingLog()) {
+                    Aliopt.LOGGER.info("[aliopt] Encoded in {}ms, packed local raw payload ({} bytes) in {}ms (skipped GZIP for singleplayer)",
+                            encodeElapsed, packed.length, System.currentTimeMillis() - compressStart);
+                }
+            } else {
+                List<LootDataChunkMessage> chunks = ((AbstractServerAccessor) (Object) server).aliopt$getChunks();
+                ArrayList<LootDataChunkMessage> builtChunks = new ArrayList<>();
+                if (AlioptConfig.enableFastCompression()) {
+                    FastCompressionUtils.compressAndStoreData("ali", rawBuf, (i, data) -> builtChunks.add(new LootDataChunkMessage(i, data)));
+                } else {
+                    NetworkUtils.compressAndStoreData("ali", rawBuf, (i, data) -> builtChunks.add(new LootDataChunkMessage(i, data)));
+                }
+                synchronized (CHUNK_LOCK) {
+                    if (!isCancelled(gen)) {
+                        chunks.clear();
+                        chunks.addAll(builtChunks);
+                    }
+                }
+                if (AlioptConfig.enableDiagnosticTimingLog()) {
+                    Aliopt.LOGGER.info("[aliopt] Encoded in {}ms, compressed in {}ms", encodeElapsed, System.currentTimeMillis() - compressStart);
+                }
+            }
+
+            serverRegistry.printRuntimeInfo(config.logMoreStatistics);
+        } catch (Throwable t) {
+            Aliopt.LOGGER.error("[aliopt] Unexpected error in loot worker: {}", t.getMessage(), t);
+        } finally {
+            if (fastProbe != null) {
+                GlmOptimizationEngine.unbindProbe();
+            }
+            ParseOptHelper.clearServerCaches();
+            server.getFakeLootDataManager().clearLootTables();
+            serverRegistry.clearCaches();
+            TooltipContext.clearPalette();
+        }
+    }
+
+    private static boolean isCancelled(long gen) {
+        return gen != GENERATION.get();
+    }
+
+    @NotNull
+    private static Map<ResourceLocation, LootTable> collectLootTables(ReloadableServerRegistries.Holder manager) {
+        HashMap<ResourceLocation, LootTable> lootTables = new HashMap<>(4096);
+        manager.get().lookup(Registries.LOOT_TABLE).ifPresent(lookup ->
+                lookup.listElements().forEach(ref -> lootTables.put(ref.key().location(), ref.value())));
+        return lootTables;
+    }
+
+    private static void collectBlockPages(
+            AliConfig config,
+            Map<ResourceLocation, LootTable> lootTables,
+            List<ILootModifier<?>> blockLootModifiers,
+            List<ILootModifier<?>> lootTableLootModifiers,
+            List<ILootModifier<?>> unboundedLootModifiers,
+            List<PendingPage> pages
+    ) {
+        LinkedHashMap<ResourceLocation, List<Block>> blocksByLootTable = new LinkedHashMap<>(16384);
+        for (Block block : BuiltInRegistries.BLOCK) {
+            ResourceLocation location = Utils.getLootTableKey(block);
+            if (location == null) {
+                continue;
+            }
+            blocksByLootTable.computeIfAbsent(location, k -> new ArrayList<>(1)).add(block);
+        }
+        List<BlockLootCategory> categories = config.blockCategories;
+        boolean hasBlockMods = !blockLootModifiers.isEmpty();
+        boolean hasTableMods = !lootTableLootModifiers.isEmpty();
+        boolean hasUnbounded = !unboundedLootModifiers.isEmpty();
+
+        for (Map.Entry<ResourceLocation, List<Block>> entry : blocksByLootTable.entrySet()) {
+            ResourceLocation location = entry.getKey();
+            List<Block> rawBlocks = entry.getValue();
+            List<Block> blocks;
+            if (rawBlocks.size() == 1) {
+                Block only = rawBlocks.get(0);
+                blocks = isBlockShown(categories, only) ? rawBlocks : Collections.emptyList();
+            } else {
+                ArrayList<Block> filtered = new ArrayList<>(rawBlocks.size());
+                for (int i = 0; i < rawBlocks.size(); ++i) {
+                    Block b = rawBlocks.get(i);
+                    if (isBlockShown(categories, b)) {
+                        filtered.add(b);
+                    }
+                }
+                blocks = filtered;
+            }
+            LootTable lootTable = lootTables.remove(location);
+            if (blocks.isEmpty()) {
+                continue;
+            }
+            List<ILootModifier<?>> mods;
+            if (!hasBlockMods && !hasTableMods && !hasUnbounded) {
+                mods = Collections.emptyList();
+            } else {
+                ArrayList<ILootModifier<?>> matched = new ArrayList<>();
+                if (hasBlockMods) {
+                    for (ILootModifier<?> m : blockLootModifiers) {
+                        for (int i = 0; i < blocks.size(); ++i) {
+                            if (predicateModifier(m, blocks.get(i))) {
+                                matched.add(m);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (hasTableMods) {
+                    for (ILootModifier<?> m : lootTableLootModifiers) {
+                        if (predicateModifier(m, location)) {
+                            matched.add(m);
+                        }
+                    }
+                }
+                if (hasUnbounded) {
+                    matched.addAll(unboundedLootModifiers);
+                }
+                mods = matched.isEmpty() ? Collections.emptyList() : matched;
+            }
+            LootPage page = new LootPage(location, LootContextParamSets.BLOCK, blocks, Collections.emptyList(), Collections::emptyList);
+            pages.add(new PendingPage(PageKind.BLOCK, page, lootTable, mods));
+        }
+    }
+
+    private static boolean isBlockShown(List<BlockLootCategory> categories, Block block) {
+        for (int i = 0; i < categories.size(); ++i) {
+            BlockLootCategory c = categories.get(i);
+            if (c.validate(block)) {
+                return !c.isHidden();
+            }
+        }
+        return false;
+    }
+
+    private static boolean isEntityShown(List<EntityLootCategory> categories, EntityType<?> type) {
+        for (int i = 0; i < categories.size(); ++i) {
+            EntityLootCategory c = categories.get(i);
+            if (c.validate(type)) {
+                return !c.isHidden();
+            }
+        }
+        return false;
+    }
+
+    private static boolean isGameplayShown(List<GameplayLootCategory> categories, ResourceLocation location) {
+        for (int i = 0; i < categories.size(); ++i) {
+            GameplayLootCategory c = categories.get(i);
+            if (c.validate(location)) {
+                return !c.isHidden();
+            }
+        }
+        return false;
+    }
+
+    private static boolean isTradeShown(List<TradeLootCategory> categories, ResourceLocation location) {
+        for (int i = 0; i < categories.size(); ++i) {
+            TradeLootCategory c = categories.get(i);
+            if (c.validate(location)) {
+                return !c.isHidden();
+            }
+        }
+        return false;
+    }
+
+    private static void collectEntityPages(
+            AliServerRegistry serverRegistry,
+            AliConfig config,
+            ServerLevel level,
+            Map<ResourceLocation, LootTable> lootTables,
+            Map<ResourceLocation, LootTable> fakeLootTables,
+            List<ILootModifier<?>> entityLootModifiers,
+            List<ILootModifier<?>> lootTableLootModifiers,
+            List<ILootModifier<?>> unboundedLootModifiers,
+            boolean hasPageLootModifiers,
+            Set<ResourceLocation> referencedLootTables,
+            List<PendingPage> pages
+    ) {
+        EntityLootTableResolver resolver = new EntityLootTableResolver(serverRegistry, level, serverRegistry.getEntityLootTables(), referencedLootTables);
+        HashSet<ResourceLocation> candidates = new HashSet<>(lootTables.keySet());
+        HashSet<ResourceLocation> disabledLootTables = new HashSet<>();
+        HashSet<ResourceLocation> disabledEntitiesSet = new HashSet<>(config.disabledEntities);
+        candidates.addAll(fakeLootTables.keySet());
+        if (!entityLootModifiers.isEmpty() || hasPageLootModifiers) {
+            for (EntityType<?> entityType : BuiltInRegistries.ENTITY_TYPE) {
+                if (DefaultAttributes.hasSupplier(entityType)) {
+                    candidates.add(entityType.getDefaultLootTable().location());
+                }
+            }
+        }
+
+        List<EntityLootCategory> entityCategories = config.entityCategories;
+        boolean hasEntityMods = !entityLootModifiers.isEmpty();
+        boolean hasTableMods = !lootTableLootModifiers.isEmpty();
+        boolean hasUnbounded = !unboundedLootModifiers.isEmpty();
+
+        for (EntityLootTableResolver.EntityPage entityPage : resolver.resolveAll(candidates)) {
+            ResourceLocation location = entityPage.id();
+            List<EntityType<?>> pageTypes = entityPage.types();
+            boolean allDisabled = !pageTypes.isEmpty();
+            for (int i = 0; i < pageTypes.size(); ++i) {
+                if (!disabledEntitiesSet.contains(BuiltInRegistries.ENTITY_TYPE.getKey(pageTypes.get(i)))) {
+                    allDisabled = false;
+                    break;
+                }
+            }
+            if (allDisabled) {
+                disabledLootTables.add(location);
+                continue;
+            }
+            ArrayList<EntityType<?>> entityTypes = new ArrayList<>(pageTypes.size());
+            for (int i = 0; i < pageTypes.size(); ++i) {
+                EntityType<?> t = pageTypes.get(i);
+                if (isEntityShown(entityCategories, t)) {
+                    entityTypes.add(t);
+                }
+            }
+            LootTable lootTable = lootTables.remove(location);
+            if (entityTypes.isEmpty()) {
+                continue;
+            }
+            Supplier<List<Entity>> samples = Suppliers.memoize(() -> {
+                ArrayList<Entity> list = new ArrayList<>();
+                for (EntityType<?> t : entityTypes) {
+                    list.addAll(sampleEntities(resolver, t, location));
+                }
+                return list;
+            });
+            LootPage page = new LootPage(location, LootContextParamSets.ENTITY, Collections.emptyList(), entityTypes, samples);
+            List<ILootModifier<?>> mods;
+            if (!hasEntityMods && !hasTableMods && !hasUnbounded) {
+                mods = Collections.emptyList();
+            } else {
+                ArrayList<ILootModifier<?>> matched = new ArrayList<>();
+                if (hasEntityMods) {
+                    List<Entity> sampled = samples.get();
+                    for (ILootModifier<?> m : entityLootModifiers) {
+                        for (int i = 0; i < sampled.size(); ++i) {
+                            if (predicateModifier(m, sampled.get(i))) {
+                                matched.add(m);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (hasTableMods) {
+                    for (ILootModifier<?> m : lootTableLootModifiers) {
+                        if (predicateModifier(m, location)) {
+                            matched.add(m);
+                        }
+                    }
+                }
+                if (hasUnbounded) {
+                    matched.addAll(unboundedLootModifiers);
+                }
+                mods = matched.isEmpty() ? Collections.emptyList() : matched;
+            }
+            pages.add(new PendingPage(PageKind.ENTITY, page, lootTable, mods, entityPage.reason()));
+        }
+        lootTables.keySet().removeAll(disabledLootTables);
+    }
+
+    private static void collectGameplayPages(
+            AliConfig config,
+            Map<ResourceLocation, LootTable> lootTables,
+            List<ILootModifier<?>> lootTableLootModifiers,
+            List<ILootModifier<?>> unboundedLootModifiers,
+            List<PendingPage> pages
+    ) {
+        List<GameplayLootCategory> categories = config.gameplayCategories;
+        boolean hasTableMods = !lootTableLootModifiers.isEmpty();
+        boolean hasUnbounded = !unboundedLootModifiers.isEmpty();
+
+        for (Map.Entry<ResourceLocation, LootTable> entry : lootTables.entrySet()) {
+            ResourceLocation location = entry.getKey();
+            if (!isGameplayShown(categories, location)) {
+                continue;
+            }
+            LootTable lootTable = entry.getValue();
+            List<ILootModifier<?>> mods;
+            if (!hasTableMods && !hasUnbounded) {
+                mods = Collections.emptyList();
+            } else {
+                ArrayList<ILootModifier<?>> matched = new ArrayList<>();
+                if (hasTableMods) {
+                    for (ILootModifier<?> m : lootTableLootModifiers) {
+                        if (predicateModifier(m, location)) {
+                            matched.add(m);
+                        }
+                    }
+                }
+                if (hasUnbounded) {
+                    matched.addAll(unboundedLootModifiers);
+                }
+                mods = matched.isEmpty() ? Collections.emptyList() : matched;
+            }
+            LootPage page = new LootPage(location, lootTable.getParamSet(), Collections.emptyList(), Collections.emptyList(), Collections::emptyList);
+            pages.add(new PendingPage(PageKind.GAMEPLAY, page, lootTable, mods));
+        }
+        lootTables.clear();
+    }
+
+    @NotNull
+    private static Set<IPageLootModifier> evaluatePages(
+            AliConfig config,
+            List<PendingPage> pages,
+            List<IPageLootModifier> eagerLootModifiers,
+            @Nullable GlmOptimizationEngine.GlmIndex eagerIndex,
+            long gen
+    ) {
+        Set<IPageLootModifier> boundLootModifiers = Collections.newSetFromMap(new IdentityHashMap<>());
+        if (eagerLootModifiers.isEmpty()) {
+            return boundLootModifiers;
+        }
+        boolean showUnbounded = config.showUnboundedGlobalLootModifiers;
+        for (int pIdx = 0; pIdx < pages.size(); ++pIdx) {
+            if ((pIdx & 1023) == 0 && isCancelled(gen)) {
+                return boundLootModifiers;
+            }
+            PendingPage pending = pages.get(pIdx);
+            if (eagerIndex != null) {
+                List<GlmOptimizationEngine.IndexedModifier> candidates = eagerIndex.queryCandidates(pending.page);
+                for (int i = 0; i < candidates.size(); ++i) {
+                    IPageLootModifier modifier = candidates.get(i).modifier();
+                    PageMatch match = testModifier(modifier, pending.page);
+                    if (match.match() == Match.YES) {
+                        pending.boundLootModifiers.add(new MatchedModifier(modifier, match));
+                        boundLootModifiers.add(modifier);
+                    } else if (match.match() == Match.UNKNOWN && showUnbounded) {
+                        pending.unknownLootModifiers.add(new MatchedModifier(modifier, match));
+                    }
+                }
+            } else {
+                for (int i = 0; i < eagerLootModifiers.size(); ++i) {
+                    IPageLootModifier modifier = eagerLootModifiers.get(i);
+                    PageMatch match = testModifier(modifier, pending.page);
+                    if (match.match() == Match.YES) {
+                        pending.boundLootModifiers.add(new MatchedModifier(modifier, match));
+                        boundLootModifiers.add(modifier);
+                    } else if (match.match() == Match.UNKNOWN && showUnbounded) {
+                        pending.unknownLootModifiers.add(new MatchedModifier(modifier, match));
+                    }
+                }
+            }
+        }
+        return boundLootModifiers;
+    }
+
+    @NotNull
+    private static Map<ResourceLocation, IDataNode> buildPages(
+            AliServerRegistry serverRegistry,
+            AliConfig config,
+            @Nullable SpawnInfo spawnInfo,
+            List<PendingPage> pages,
+            Map<ResourceLocation, LootTable> fakeLootTables,
+            List<IPageLootModifier> pageLootModifiers,
+            List<IPageLootModifier> lazyLootModifiers,
+            @Nullable GlmOptimizationEngine.GlmIndex lazyIndex,
+            Set<IPageLootModifier> boundLootModifiers,
+            Set<Object> attachedLootModifiers,
+            long gen
+    ) {
+        HashMap<ResourceLocation, IDataNode> lootNodes = new HashMap<>(16384);
+        IdentityHashMap<IPageLootModifier, Integer> modifierOrder = new IdentityHashMap<>(pageLootModifiers.size() * 2);
+        for (int i = 0; i < pageLootModifiers.size(); ++i) {
+            modifierOrder.put(pageLootModifiers.get(i), i);
+        }
+        Set<ResourceLocation> defaultFunctions = new HashSet<>(config.defaultBlockLootFunctions);
+        Set<ResourceLocation> defaultConditions = new HashSet<>(config.defaultBlockLootConditions);
+        boolean hideDefaultBlockLoot = config.hideDefaultBlockLoot;
+        boolean hasLazy = !lazyLootModifiers.isEmpty();
+
+        int defaultDropLootTables = 0;
+        int itemlessPages = 0;
+        boolean diag = AlioptConfig.enableDiagnosticTimingLog();
+        long defaultDropNs = 0L;
+        long lazyNs = 0L;
+        long parseNodeNs = 0L;
+        long filterInitialNs = 0L;
+        long[] lazyBreakdown = diag ? new long[6] : null;
+        long[] plainNodeNsBox = diag ? new long[1] : null;
+        ArrayList<PendingPage> survivingPages = diag ? new ArrayList<>(20000) : null;
+
+        for (int pIdx = 0; pIdx < pages.size(); ++pIdx) {
+            if ((pIdx & 511) == 0 && isCancelled(gen)) {
+                return lootNodes;
+            }
+            PendingPage pending = pages.get(pIdx);
+            LootPage page = pending.page;
+            ResourceLocation location = page.tableId();
+            TooltipContext.set(location);
+            try {
+                PageTable table = new PageTable(serverRegistry, pending.lootTable, location, fakeLootTables, plainNodeNsBox);
+                long t0 = diag ? System.nanoTime() : 0L;
+                List<Candidate> lootModifiers = filterByItems(getCandidates(pending, boundLootModifiers), table, attachedLootModifiers);
+                if (diag) {
+                    filterInitialNs += System.nanoTime() - t0;
+                }
+
+                if (pending.lootTable == null
+                        && (!lootModifiers.isEmpty() || hasLazy)
+                        && !fakeLootTables.containsKey(location)
+                        && noneAddsItems(lootModifiers)) {
+                    ++itemlessPages;
+                    continue;
+                }
+
+                long t1 = diag ? System.nanoTime() : 0L;
+                boolean isDefaultBlock = pending.kind == PageKind.BLOCK
+                        && hideDefaultBlockLoot
+                        && allAutoDetected(lootModifiers)
+                        && !fakeLootTables.containsKey(location)
+                        && anyDefaultBlockDrop(serverRegistry, defaultFunctions, defaultConditions, page.blocks(), pending.lootTable);
+                if (diag) {
+                    defaultDropNs += System.nanoTime() - t1;
+                }
+                if (isDefaultBlock) {
+                    ++defaultDropLootTables;
+                    continue;
+                }
+
+                if (survivingPages != null) {
+                    survivingPages.add(pending);
+                }
+
+                if (hasLazy) {
+                    long t2 = diag ? System.nanoTime() : 0L;
+                    lootModifiers = addLazyCandidates(pending, lazyLootModifiers, lazyIndex, modifierOrder, lootModifiers, table, attachedLootModifiers, lazyBreakdown);
+                    if (diag) {
+                        lazyNs += System.nanoTime() - t2;
+                    }
+                }
+
+                long t3 = diag ? System.nanoTime() : 0L;
+                IDataNode node = parseNode(serverRegistry, lootModifiers, table);
+                if (diag) {
+                    parseNodeNs += System.nanoTime() - t3;
+                }
+                if (node != null) {
+                    lootNodes.put(location, pending.kind == PageKind.ENTITY
+                            ? asEntityNode(node, location, page.entityTypes(), spawnInfo, pending.reason)
+                            : node);
+                    continue;
+                }
+                if (pending.kind == PageKind.BLOCK && noneEmptyBlockTable(page.blocks())) {
+                    ALI_LOGGER.debug("Missing block loot table for {}", location);
+                } else if (pending.kind == PageKind.ENTITY && !location.equals(BuiltInLootTables.EMPTY.location())) {
+                    ALI_LOGGER.debug("Missing entity loot table for {}", location);
+                }
+            } catch (Throwable e) {
+                ALI_LOGGER.warn("Failed to parse {} loot table {} with error {}", pending.kind.name().toLowerCase(Locale.ROOT), location, e.getMessage(), e);
+            } finally {
+                TooltipContext.clear();
+            }
+        }
+
+        if (diag) {
+            Aliopt.LOGGER.info(
+                    "[aliopt] buildPages breakdown: initialFilter={}ms, defaultBlockCheck={}ms, addLazy={}ms (test={}ms, ops={}ms, filter={}ms, tested={}, matched={}), plainNodeParse={}ms, parseNode={}ms, surviving={}",
+                    String.format("%.1f", filterInitialNs / 1_000_000.0),
+                    String.format("%.1f", defaultDropNs / 1_000_000.0),
+                    String.format("%.1f", lazyNs / 1_000_000.0),
+                    String.format("%.1f", lazyBreakdown[2] / 1_000_000.0),
+                    String.format("%.1f", lazyBreakdown[3] / 1_000_000.0),
+                    String.format("%.1f", lazyBreakdown[4] / 1_000_000.0),
+                    lazyBreakdown[0],
+                    lazyBreakdown[1],
+                    String.format("%.1f", plainNodeNsBox[0] / 1_000_000.0),
+                    String.format("%.1f", parseNodeNs / 1_000_000.0),
+                    survivingPages.size()
+            );
+            verifyUnattachedModifiers(pageLootModifiers, attachedLootModifiers, pages, survivingPages, lazyIndex);
+        }
+
+        if (defaultDropLootTables > 0) {
+            ALI_LOGGER.info("Skipped {} block loot tables dropping only the block itself", defaultDropLootTables);
+        }
+        if (itemlessPages > 0) {
+            ALI_LOGGER.info("Skipped {} pages without a loot table that no loot modifier adds items to", itemlessPages);
+        }
+        return lootNodes;
+    }
+
+    /**
+     * 仅诊断模式启用：对所有未挂载到任何页面的修改器执行线性复核，定位与原版 ALI 之间的任何微小差异。
+     */
+    private static void verifyUnattachedModifiers(
+            List<IPageLootModifier> allPageModifiers,
+            Set<Object> attachedLootModifiers,
+            List<PendingPage> allPages,
+            List<PendingPage> survivingPages,
+            @Nullable GlmOptimizationEngine.GlmIndex lazyIndex
+    ) {
+        long start = System.currentTimeMillis();
+        ArrayList<IPageLootModifier> unattached = new ArrayList<>();
+        for (IPageLootModifier m : allPageModifiers) {
+            if (!attachedLootModifiers.contains(m)) {
+                unattached.add(m);
+            }
+        }
+        int diffWithProbe = 0;
+        for (IPageLootModifier m : unattached) {
+            List<PendingPage> targetPages = m.isAutoDetected() ? survivingPages : allPages;
+            for (int i = 0; i < targetPages.size(); ++i) {
+                PendingPage p = targetPages.get(i);
+                PageMatch match = testModifier(m, p.page);
+                if (match.match() == Match.YES) {
+                    ++diffWithProbe;
+                    boolean inIndex = false;
+                    if (lazyIndex != null && m.isAutoDetected()) {
+                        for (GlmOptimizationEngine.IndexedModifier im : lazyIndex.queryCandidates(p.page)) {
+                            if (im.modifier() == m) {
+                                inIndex = true;
+                                break;
+                            }
+                        }
+                    }
+                    Aliopt.LOGGER.warn(
+                            "[aliopt] DIFF(withFastProbe): unattached modifier {} matched page {} (kind={}, ps={}, blocks={}, entities={}, inIndex={})",
+                            GlmOptimizationEngine.describeModifier(m), p.page.tableId(), p.kind, p.page.paramSet(),
+                            p.page.blocks().size(), p.page.entityTypes().size(), inIndex
+                    );
+                    break;
+                }
+            }
+        }
+        // 解绑快速探测器，用原版 LootContextProbe 再测一次未命中项，排查 FastPageProbe 差异
+        GlmOptimizationEngine.unbindProbe();
+        int diffRawProbe = 0;
+        for (IPageLootModifier m : unattached) {
+            List<PendingPage> targetPages = m.isAutoDetected() ? survivingPages : allPages;
+            for (int i = 0; i < targetPages.size(); ++i) {
+                PendingPage p = targetPages.get(i);
+                PageMatch match = testModifier(m, p.page);
+                if (match.match() == Match.YES) {
+                    ++diffRawProbe;
+                    Aliopt.LOGGER.warn(
+                            "[aliopt] DIFF(rawVanillaProbe): unattached modifier {} matched page {} (kind={}, ps={}, blocks={}, entities={})",
+                            GlmOptimizationEngine.describeModifier(m), p.page.tableId(), p.kind, p.page.paramSet(),
+                            p.page.blocks().size(), p.page.entityTypes().size()
+                    );
+                    break;
+                }
+            }
+        }
+        Aliopt.LOGGER.info(
+                "[aliopt] Unattached modifier verifier checked {} modifiers in {}ms: diffWithProbe={}, diffRawProbe={}",
+                unattached.size(), System.currentTimeMillis() - start, diffWithProbe, diffRawProbe
+        );
+    }
+
+    @NotNull
+    private static List<Candidate> addLazyCandidates(
+            PendingPage pending,
+            List<IPageLootModifier> lazyLootModifiers,
+            @Nullable GlmOptimizationEngine.GlmIndex lazyIndex,
+            Map<IPageLootModifier, Integer> modifierOrder,
+            List<Candidate> candidates,
+            PageTable table,
+            Set<Object> attachedLootModifiers,
+            long @Nullable [] statsOut
+    ) {
+        ArrayList<Candidate> lazyCandidates = null;
+        if (lazyIndex != null) {
+            long tTest = statsOut != null ? System.nanoTime() : 0L;
+            List<GlmOptimizationEngine.IndexedModifier> indexed = lazyIndex.queryCandidates(pending.page);
+            if (statsOut != null) {
+                statsOut[0] += indexed.size();
+            }
+            for (int i = 0; i < indexed.size(); ++i) {
+                IPageLootModifier modifier = indexed.get(i).modifier();
+                long tSingle = statsOut != null ? System.nanoTime() : 0L;
+                PageMatch match = testModifier(modifier, pending.page);
+                if (statsOut != null) {
+                    statsOut[2] += System.nanoTime() - tSingle;
+                }
+                if (match.match() != Match.YES) {
+                    continue;
+                }
+                if (statsOut != null) {
+                    statsOut[1]++;
+                }
+                if (lazyCandidates == null) {
+                    lazyCandidates = new ArrayList<>(4);
+                }
+                long tOps = statsOut != null ? System.nanoTime() : 0L;
+                addCandidate(lazyCandidates, modifier, () -> modifier.getOperations(pending.page, match), false);
+                if (statsOut != null) {
+                    statsOut[3] += System.nanoTime() - tOps;
+                }
+            }
+            if (statsOut != null && tTest == 0L) {
+                statsOut[5] = 0L;
+            }
+        } else {
+            if (statsOut != null) {
+                statsOut[0] += lazyLootModifiers.size();
+            }
+            for (int i = 0; i < lazyLootModifiers.size(); ++i) {
+                IPageLootModifier modifier = lazyLootModifiers.get(i);
+                long tSingle = statsOut != null ? System.nanoTime() : 0L;
+                PageMatch match = testModifier(modifier, pending.page);
+                if (statsOut != null) {
+                    statsOut[2] += System.nanoTime() - tSingle;
+                }
+                if (match.match() != Match.YES) {
+                    continue;
+                }
+                if (statsOut != null) {
+                    statsOut[1]++;
+                }
+                if (lazyCandidates == null) {
+                    lazyCandidates = new ArrayList<>(4);
+                }
+                long tOps = statsOut != null ? System.nanoTime() : 0L;
+                addCandidate(lazyCandidates, modifier, () -> modifier.getOperations(pending.page, match), false);
+                if (statsOut != null) {
+                    statsOut[3] += System.nanoTime() - tOps;
+                }
+            }
+        }
+
+        if (lazyCandidates == null || lazyCandidates.isEmpty()) {
+            return candidates;
+        }
+        long tFilt = statsOut != null ? System.nanoTime() : 0L;
+        List<Candidate> filteredLazy = filterByItems(lazyCandidates, table, attachedLootModifiers);
+        if (statsOut != null) {
+            statsOut[4] += System.nanoTime() - tFilt;
+        }
+        if (filteredLazy.isEmpty()) {
+            return candidates;
+        }
+        if (candidates.isEmpty()) {
+            if (filteredLazy.size() > 1) {
+                ArrayList<Candidate> sorted = new ArrayList<>(filteredLazy);
+                sortCandidates(sorted, modifierOrder);
+                return sorted;
+            }
+            return filteredLazy;
+        }
+        ArrayList<Candidate> merged = new ArrayList<>(candidates.size() + filteredLazy.size());
+        merged.addAll(candidates);
+        merged.addAll(filteredLazy);
+        sortCandidates(merged, modifierOrder);
+        return merged;
+    }
+
+    private static void sortCandidates(List<Candidate> merged, Map<IPageLootModifier, Integer> modifierOrder) {
+        merged.sort(Comparator.comparingInt(c -> {
+            if (c.source instanceof IPageLootModifier m) {
+                Integer idx = modifierOrder.get(m);
+                return idx != null ? 1 + idx : 1;
+            }
+            return 0;
+        }));
+    }
+
+    private static boolean anyDefaultBlockDrop(
+            AliServerRegistry serverRegistry,
+            Set<ResourceLocation> defaultFunctions,
+            Set<ResourceLocation> defaultConditions,
+            List<Block> blocks,
+            @Nullable LootTable lootTable
+    ) {
+        if (lootTable == null) {
+            return false;
+        }
+        for (int i = 0; i < blocks.size(); ++i) {
+            if (isDefaultBlockDrop(serverRegistry, defaultFunctions, defaultConditions, blocks.get(i), lootTable)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isDefaultBlockDrop(
+            AliServerRegistry serverRegistry,
+            Set<ResourceLocation> defaultFunctions,
+            Set<ResourceLocation> defaultConditions,
+            Block block,
+            LootTable lootTable
+    ) {
+        LootTableAccessor tableAcc = (LootTableAccessor) (Object) lootTable;
+        if (!isIgnoredFunctions(defaultFunctions, tableAcc.aliopt$getFunctions())) {
+            return false;
+        }
+        List<LootPool> allPools = tableAcc.aliopt$getPools();
+        LootPool singlePool = null;
+        for (int i = 0; i < allPools.size(); ++i) {
+            LootPool p = allPools.get(i);
+            if (!((LootPoolAccessor) (Object) p).aliopt$getEntries().isEmpty()) {
+                if (singlePool != null) {
+                    return false;
+                }
+                singlePool = p;
+            }
+        }
+        if (singlePool == null) {
+            return false;
+        }
+        LootPoolAccessor poolAcc = (LootPoolAccessor) (Object) singlePool;
+        List<LootPoolEntryContainer> entries = poolAcc.aliopt$getEntries();
+        if (entries.size() != 1
+                || !isIgnoredFunctions(defaultFunctions, poolAcc.aliopt$getFunctions())
+                || !isIgnoredConditions(defaultConditions, poolAcc.aliopt$getConditions())) {
+            return false;
+        }
+
+        // 先走 ConstantValue 零分配快速通道，绝大多数原版/模组方块掉落池均为 rolls=1, bonusRolls=0
+        NumberProvider rolls = singlePool.getRolls();
+        if (rolls instanceof ConstantValue cv) {
+            if (cv.value() != 1.0f) {
+                return false;
+            }
+        } else if (!isConstant(serverRegistry.convertIntNumber(serverRegistry, rolls, new ArrayList<>()), 1.0f)) {
+            return false;
+        }
+
+        NumberProvider bonusRolls = singlePool.getBonusRolls();
+        if (bonusRolls instanceof ConstantValue cv) {
+            if (cv.value() != 0.0f) {
+                return false;
+            }
+        } else if (!isConstant(serverRegistry.convertNumber(serverRegistry, bonusRolls, new ArrayList<>()), 0.0f)) {
+            return false;
+        }
+
+        LootPoolEntryContainer entry = entries.get(0);
+        if (!(entry instanceof LootItem lootItem)) {
+            return false;
+        }
+        if (((LootItemAccessor) (Object) lootItem).aliopt$getItem().value() != block.asItem()) {
+            return false;
+        }
+        if (!isIgnoredFunctions(defaultFunctions, ((LootPoolSingletonAccessor) (Object) lootItem).aliopt$getFunctions())) {
+            return false;
+        }
+        return isIgnoredConditions(defaultConditions, ((LootPoolEntryAccessor) (Object) lootItem).aliopt$getConditions());
+    }
+
+    private static boolean isIgnoredFunctions(Set<ResourceLocation> allowed, List<LootItemFunction> functions) {
+        for (int i = 0; i < functions.size(); ++i) {
+            if (!allowed.contains(BuiltInRegistries.LOOT_FUNCTION_TYPE.getKey(functions.get(i).getType()))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isIgnoredConditions(Set<ResourceLocation> allowed, List<LootItemCondition> conditions) {
+        for (int i = 0; i < conditions.size(); ++i) {
+            if (!allowed.contains(BuiltInRegistries.LOOT_CONDITION_TYPE.getKey(conditions.get(i).getType()))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isConstant(NumberExpr expr, float value) {
+        return expr instanceof NumberExpr.Const c && c.value() == (double) value;
+    }
+
+    private static boolean noneEmptyBlockTable(List<Block> blocks) {
+        for (int i = 0; i < blocks.size(); ++i) {
+            if (blocks.get(i).getLootTable().equals(BuiltInLootTables.EMPTY)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean allAutoDetected(List<Candidate> candidates) {
+        for (int i = 0; i < candidates.size(); ++i) {
+            if (!(candidates.get(i).source instanceof IPageLootModifier m && m.isAutoDetected())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean noneAddsItems(List<Candidate> candidates) {
+        for (int i = 0; i < candidates.size(); ++i) {
+            List<IOperation> ops = candidates.get(i).operations;
+            for (int j = 0; j < ops.size(); ++j) {
+                if (ops.get(j) instanceof IOperation.AddOperation add && hasAnyItems(add.node())) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean hasAnyItems(IDataNode node) {
+        if (node instanceof ListNode listNode) {
+            for (IDataNode child : listNode.nodes()) {
+                if (hasAnyItems(child)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (node instanceof IItemNode itemNode) {
+            return !itemNode.getItems().isEmpty();
+        }
+        return false;
+    }
+
+    @Nullable
+    private static IDataNode parseNode(AliServerRegistry serverRegistry, List<Candidate> lootModifiers, PageTable table) {
+        List<IOperation> operations;
+        if (lootModifiers.isEmpty()) {
+            operations = Collections.emptyList();
+        } else {
+            ArrayList<IOperation> flat = new ArrayList<>();
+            for (int i = 0; i < lootModifiers.size(); ++i) {
+                flat.addAll(lootModifiers.get(i).operations);
+            }
+            operations = flat;
+        }
+        IDataNode node;
+        if (table.lootTable != null) {
+            LootTableNode plainNode = table.getPlainNode();
+            if (!operations.isEmpty()) {
+                NodeUtils.processOperations(operations, plainNode);
+            }
+            node = plainNode;
+        } else if (!lootModifiers.isEmpty()) {
+            node = serverRegistry.parseTable(operations);
+        } else {
+            LootTable fakeLootTable = table.fakeLootTables.get(table.location);
+            return fakeLootTable != null ? serverRegistry.parseTable(Collections.emptyList(), fakeLootTable) : null;
+        }
+        if (node instanceof LootTableNode lootTableNode) {
+            for (IDataNode fakePool : table.getFakePools()) {
+                lootTableNode.addChildren(fakePool);
+            }
+        }
+        return node;
+    }
+
+    @NotNull
+    private static Map<ResourceLocation, IDataNode> removeEmptyLootTable(AliServerRegistry serverRegistry, Map<ResourceLocation, IDataNode> lootNodes) {
+        HashMap<ResourceLocation, IDataNode> result = new HashMap<>(lootNodes.size());
+        int emptyLootTables = 0;
+        int injectedLootTables = 0;
+        for (Map.Entry<ResourceLocation, IDataNode> entry : lootNodes.entrySet()) {
+            IDataNode node = entry.getValue();
+            NodeUtils.replaceEmptyItems(node);
+            if (node instanceof ListNode listNode) {
+                listNode.optimizeList();
+            }
+            if (hasAnyItems(node)) {
+                if (!serverRegistry.isSubTable(entry.getKey())) {
+                    result.put(entry.getKey(), node);
+                } else {
+                    ++injectedLootTables;
+                }
+            } else {
+                ++emptyLootTables;
+            }
+        }
+        ALI_LOGGER.info("Skipped {} empty or hidden loot tables and {} injected loot tables", emptyLootTables, injectedLootTables);
+        return result;
+    }
+
+    private static void addEntitiesWithoutLoot(AliConfig config, SpawnInfo spawnInfo, Map<ResourceLocation, IDataNode> lootNodes) {
+        Set<EntityType<?>> shownEntities = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (IDataNode n : lootNodes.values()) {
+            if (n instanceof EntityLootTableNode en) {
+                shownEntities.add(en.getEntityType());
+            }
+        }
+        Set<ResourceLocation> disabledEntitiesSet = new HashSet<>(config.disabledEntities);
+        int addedEntities = 0;
+        for (EntityType<?> entityType : spawnInfo.getEntityTypes()) {
+            try {
+                ResourceLocation location = entityType.getDefaultLootTable().location();
+                if (shownEntities.contains(entityType)
+                        || lootNodes.containsKey(location)
+                        || disabledEntitiesSet.contains(BuiltInRegistries.ENTITY_TYPE.getKey(entityType))
+                        || !isEntityShown(config.entityCategories, entityType)) {
+                    continue;
+                }
+                LootTableNode emptyTable = new LootTableNode(Collections.emptyList(), TooltipNode.empty());
+                lootNodes.put(location, new EntityLootTableNode(emptyTable, entityType, spawnInfo.getEntityTooltip(entityType)));
+                ++addedEntities;
+            } catch (Throwable e) {
+                ALI_LOGGER.warn("Failed to add spawning entity {} without loot", BuiltInRegistries.ENTITY_TYPE.getKey(entityType), e);
+            }
+        }
+        ALI_LOGGER.info("Added {} spawning entities without loot", addedEntities);
+    }
+
+    private static void logUnregisteredTraders(AliServerRegistry serverRegistry, AliConfig config, ServerLevel level) {
+        long startTime = System.currentTimeMillis();
+        Set<EntityType<?>> registered = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (AliServerRegistry.Trades t : serverRegistry.getTrades().values()) {
+            registered.add(t.entityType());
+        }
+        TraderDetector detector = new TraderDetector(serverRegistry, level);
+        detector.findTraders(type -> !registered.contains(type)).forEach((type, entityClass) ->
+                ALI_LOGGER.warn("Unregistered trading entity {} ({})", BuiltInRegistries.ENTITY_TYPE.getKey(type), entityClass.getName()));
+        if (config.logMoreStatistics || AlioptConfig.enableDiagnosticTimingLog()) {
+            ALI_LOGGER.info("Detecting unregistered trading entities took {}ms, {} entity types had to be created",
+                    System.currentTimeMillis() - startTime, detector.getCreatedTypes());
+        }
+    }
+
+    @NotNull
+    private static Map<ResourceLocation, IDataNode> processTrades(AliServerRegistry serverRegistry, AliConfig config) {
+        HashMap<ResourceLocation, IDataNode> nodes = new HashMap<>();
+        List<TradeLootCategory> categories = config.tradeCategories;
+        for (Map.Entry<ResourceLocation, AliServerRegistry.Trades> entry : serverRegistry.getTrades().entrySet()) {
+            ResourceLocation location = entry.getKey();
+            TooltipContext.set(location);
+            try {
+                if (isTradeShown(categories, location)) {
+                    TradeNode tradeNode = serverRegistry.parseTrade(location, entry.getValue());
+                    if (!tradeNode.nodes().isEmpty()) {
+                        nodes.put(location, tradeNode);
+                    } else {
+                        ALI_LOGGER.warn("No trades defined for {}", location);
+                    }
+                }
+            } catch (Throwable e) {
+                ALI_LOGGER.warn("Failed to parse trade for {} with error {}", location, e.getMessage(), e);
+            } finally {
+                TooltipContext.clear();
+            }
+        }
+        return nodes;
+    }
+
+    private static void writeLootData(AliServerRegistry serverRegistry, RegistryFriendlyByteBuf buf, Map<ResourceLocation, IDataNode> lootNodes) {
+        int countIndex = buf.writerIndex();
+        int successfulNodes = 0;
+        buf.writeInt(lootNodes.size());
+        for (Map.Entry<ResourceLocation, IDataNode> entry : lootNodes.entrySet()) {
+            int startOfEntry = buf.writerIndex();
+            buf.writeResourceLocation(entry.getKey());
+            buf.writeResourceLocation(entry.getValue().getId());
+            if (NetworkUtils.writeNodeData("ali", serverRegistry, buf, entry.getKey(), entry.getValue())) {
+                ++successfulNodes;
+            } else {
+                buf.writerIndex(startOfEntry);
+            }
+        }
+        if (successfulNodes != lootNodes.size()) {
+            ALI_LOGGER.warn("Only {} of {} node(s) were encoded successfully", successfulNodes, lootNodes.size());
+            int endIndex = buf.writerIndex();
+            buf.writerIndex(countIndex);
+            buf.writeInt(successfulNodes);
+            buf.writerIndex(endIndex);
+        }
+        lootNodes.clear();
+    }
+
+    @NotNull
+    private static List<Entity> sampleEntities(EntityLootTableResolver resolver, EntityType<?> type, ResourceLocation lootTable) {
+        List<Entity> entities = resolver.getEntities(type);
+        ArrayList<Entity> variants = null;
+        for (int i = 0; i < entities.size(); ++i) {
+            Entity e = entities.get(i);
+            if (e instanceof Mob mob && mob.getLootTable() != null && lootTable.equals(mob.getLootTable().location())) {
+                if (variants == null) {
+                    variants = new ArrayList<>();
+                }
+                variants.add(e);
+            }
+        }
+        return variants == null ? entities : variants;
+    }
+
+    @NotNull
+    private static IDataNode asEntityNode(IDataNode node, ResourceLocation location, List<EntityType<?>> entityTypes, @Nullable SpawnInfo spawnInfo, @Nullable EntityLootTableResolver.PageReason reason) {
+        if (node instanceof LootTableNode lootTableNode) {
+            TooltipNode spawnTooltip = spawnInfo != null ? spawnInfo.getEntityTooltip(entityTypes.getFirst()) : TooltipNode.empty();
+            return new EntityLootTableNode(lootTableNode, entityTypes.getFirst(), infoTooltip(location, reason, spawnTooltip));
+        }
+        return node;
+    }
+
+    @NotNull
+    private static TooltipNode infoTooltip(ResourceLocation location, @Nullable EntityLootTableResolver.PageReason reason, TooltipNode spawnTooltip) {
+        if (reason == null) {
+            return spawnTooltip;
+        }
+        return TooltipBuilder.branch(b -> {
+            b.add(TooltipBuilder.keyOnly(switch (reason) {
+                case VARIANT -> Lang.Description.VARIANT_LOOT;
+                case CONFIGURATION -> Lang.Description.CONFIGURED_LOOT;
+                case PLUGIN -> Lang.Description.PLUGIN_LOOT;
+            }));
+            b.add(TooltipBuilder.value(location).key(Lang.Value.LOOT_TABLE));
+            b.add(spawnTooltip);
+        }).build();
+    }
+
+    @NotNull
+    private static PageMatch testModifier(IPageLootModifier modifier, LootPage page) {
+        try {
+            return modifier.test(page);
+        } catch (Throwable e) {
+            ALI_LOGGER.warn("Failed to evaluate loot modifier for {}: {}", page.tableId(), e.getMessage(), e);
+            return PageMatch.NO;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> boolean predicateModifier(ILootModifier<?> modifier, T value) {
+        try {
+            return ((ILootModifier<T>) modifier).predicate(value);
+        } catch (Throwable e) {
+            ALI_LOGGER.warn("Failed to evaluate loot modifier predicate for {}: {}", value, e.getMessage(), e);
+            return false;
+        }
+    }
+
+    @NotNull
+    private static List<Candidate> getCandidates(PendingPage pending, Set<IPageLootModifier> boundLootModifiers) {
+        if (pending.lootModifiers.isEmpty() && pending.boundLootModifiers.isEmpty() && pending.unknownLootModifiers.isEmpty()) {
+            return Collections.emptyList();
+        }
+        ArrayList<Candidate> candidates = new ArrayList<>(
+                pending.lootModifiers.size() + pending.boundLootModifiers.size() + pending.unknownLootModifiers.size()
+        );
+        for (int i = 0; i < pending.lootModifiers.size(); ++i) {
+            ILootModifier<?> m = pending.lootModifiers.get(i);
+            addCandidate(candidates, m, m::getOperations, m.getType() == ILootModifier.IType.UNBOUNDED);
+        }
+        for (int i = 0; i < pending.boundLootModifiers.size(); ++i) {
+            MatchedModifier mm = pending.boundLootModifiers.get(i);
+            addCandidate(candidates, mm.modifier, () -> mm.modifier.getOperations(pending.page, mm.match), false);
+        }
+        for (int i = 0; i < pending.unknownLootModifiers.size(); ++i) {
+            MatchedModifier mm = pending.unknownLootModifiers.get(i);
+            if (!boundLootModifiers.contains(mm.modifier)) {
+                addCandidate(candidates, mm.modifier, () -> mm.modifier.getOperations(pending.page, mm.match), true);
+            }
+        }
+        return candidates;
+    }
+
+    private static void addCandidate(List<Candidate> candidates, Object source, Supplier<List<IOperation>> operations, boolean unbounded) {
+        try {
+            candidates.add(new Candidate(source, operations.get(), unbounded));
+        } catch (Throwable e) {
+            ALI_LOGGER.warn("Failed to get loot modifier operations: {}", e.getMessage(), e);
+        }
+    }
+
+    @NotNull
+    private static List<Candidate> filterByItems(List<Candidate> candidates, PageTable table, Set<Object> attachedLootModifiers) {
+        if (candidates.isEmpty()) {
+            return candidates;
+        }
+        boolean allGuaranteed = true;
+        for (int i = 0; i < candidates.size(); ++i) {
+            if (!isAlwaysMatchingBounded(candidates.get(i))) {
+                allGuaranteed = false;
+                break;
+            }
+        }
+        if (allGuaranteed) {
+            for (int i = 0; i < candidates.size(); ++i) {
+                attachedLootModifiers.add(candidates.get(i).source);
+            }
+            return candidates;
+        }
+        List<ItemStack> items = table.getItems();
+        ArrayList<Candidate> matched = new ArrayList<>(candidates.size());
+        for (int i = 0; i < candidates.size(); ++i) {
+            Candidate c = candidates.get(i);
+            if (isAlwaysMatchingBounded(c) || matchesItems(c, items)) {
+                matched.add(c);
+                attachedLootModifiers.add(c.source);
+            }
+        }
+        return matched;
+    }
+
+    private static boolean isAlwaysMatchingBounded(Candidate c) {
+        if (c.unbounded) {
+            return false;
+        }
+        List<IOperation> ops = c.operations;
+        for (int i = 0; i < ops.size(); ++i) {
+            if (ops.get(i).predicate() == GlmOptimizationEngine.ALWAYS_TRUE_PREDICATE) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean matchesItems(Candidate candidate, List<ItemStack> items) {
+        if (items.isEmpty()) {
+            return !candidate.unbounded;
+        }
+        try {
+            List<IOperation> ops = candidate.operations;
+            for (int i = 0; i < items.size(); ++i) {
+                ItemStack stack = items.get(i);
+                for (int j = 0; j < ops.size(); ++j) {
+                    if (ops.get(j).predicate().test(stack)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        } catch (Throwable e) {
+            ALI_LOGGER.warn("Failed to evaluate loot modifier operation predicate: {}", e.getMessage(), e);
+            return !candidate.unbounded;
+        }
+    }
+
+    private static void collectItemsInto(IDataNode node, List<ItemStack> out) {
+        if (node instanceof ListNode listNode) {
+            for (IDataNode n : listNode.nodes()) {
+                collectItemsInto(n, out);
+            }
+        } else if (node instanceof IItemNode itemNode) {
+            out.addAll(itemNode.getItems());
+        }
+    }
+
+    @NotNull
+    private static Set<ResourceLocation> collectReferencedLootTables(
+            AliServerRegistry serverRegistry,
+            Map<ResourceLocation, LootTable> lootTables,
+            Map<ResourceLocation, LootTable> fakeLootTables
+    ) {
+        HashSet<ResourceLocation> referenced = new HashSet<>(serverRegistry.getLootTableReferences());
+        for (LootTable lootTable : lootTables.values()) {
+            collectReferences(serverRegistry, lootTable, referenced);
+        }
+        for (LootTable lootTable : fakeLootTables.values()) {
+            collectReferences(serverRegistry, lootTable, referenced);
+        }
+        return referenced;
+    }
+
+    private static void collectReferences(AliServerRegistry serverRegistry, LootTable lootTable, Set<ResourceLocation> referenced) {
+        List<LootPool> pools = ((LootTableAccessor) (Object) lootTable).aliopt$getPools();
+        for (int i = 0; i < pools.size(); ++i) {
+            collectReferences(serverRegistry, ((LootPoolAccessor) (Object) pools.get(i)).aliopt$getEntries(), referenced);
+        }
+    }
+
+    private static void collectReferences(AliServerRegistry serverRegistry, List<LootPoolEntryContainer> entries, Set<ResourceLocation> referenced) {
+        for (int i = 0; i < entries.size(); ++i) {
+            LootPoolEntryContainer entry = entries.get(i);
+            if (entry instanceof NestedLootTable nested) {
+                ((NestedLootTableAccessor) (Object) nested).aliopt$getContents()
+                        .ifLeft(key -> referenced.add(key.location()))
+                        .ifRight(lt -> collectReferences(serverRegistry, lt, referenced));
+            }
+            List<LootPoolEntryContainer> children = serverRegistry.getEntryChildren(serverRegistry, entry);
+            if (!children.isEmpty()) {
+                collectReferences(serverRegistry, children, referenced);
+            }
+        }
+    }
+
+    private static List<IDataNode> getFakeLootPools(ResourceLocation location, AliServerRegistry serverRegistry, Map<ResourceLocation, LootTable> fakeLootTables) {
+        LootTable fakeLootTable = fakeLootTables.get(location);
+        if (fakeLootTable != null) {
+            IDataNode fakeNode = serverRegistry.parseTable(Collections.emptyList(), fakeLootTable);
+            if (fakeNode instanceof LootTableNode fakeLootTableNode) {
+                return fakeLootTableNode.nodes();
+            }
+        }
+        return Collections.emptyList();
+    }
+
+    private enum PageKind {
+        BLOCK,
+        ENTITY,
+        GAMEPLAY
+    }
+
+    private record MatchedModifier(IPageLootModifier modifier, PageMatch match) {
+    }
+
+    private record Candidate(Object source, List<IOperation> operations, boolean unbounded) {
+    }
+
+    private record PhaseOneSnapshot(
+            List<PendingPage> pages,
+            Map<ResourceLocation, LootTable> fakeLootTables,
+            List<ILootModifier<?>> lootModifiers,
+            List<IPageLootModifier> pageLootModifiers,
+            Map<ResourceLocation, IDataNode> tradeNodes,
+            RegistryAccess registryAccess,
+            HolderGetter.Provider lootLookup,
+            boolean isDedicated,
+            long totalStart
+    ) {
+    }
+
+    private static final class PendingPage {
+        final PageKind kind;
+        final LootPage page;
+        @Nullable
+        final LootTable lootTable;
+        final List<ILootModifier<?>> lootModifiers;
+        @Nullable
+        final EntityLootTableResolver.PageReason reason;
+        final List<MatchedModifier> boundLootModifiers = new ArrayList<>();
+        final List<MatchedModifier> unknownLootModifiers = new ArrayList<>();
+
+        private PendingPage(PageKind kind, LootPage page, @Nullable LootTable lootTable, List<ILootModifier<?>> lootModifiers) {
+            this(kind, page, lootTable, lootModifiers, null);
+        }
+
+        private PendingPage(PageKind kind, LootPage page, @Nullable LootTable lootTable, List<ILootModifier<?>> lootModifiers, @Nullable EntityLootTableResolver.PageReason reason) {
+            this.kind = kind;
+            this.page = page;
+            this.lootTable = lootTable;
+            this.lootModifiers = lootModifiers;
+            this.reason = reason;
+        }
+    }
+
+    private static final class PageTable {
+        private final AliServerRegistry serverRegistry;
+        @Nullable
+        private final LootTable lootTable;
+        private final ResourceLocation location;
+        private final Map<ResourceLocation, LootTable> fakeLootTables;
+        private final long @Nullable [] plainNodeNsBox;
+        @Nullable
+        private LootTableNode plainNode;
+        @Nullable
+        private List<IDataNode> fakePools;
+        @Nullable
+        private List<ItemStack> items;
+
+        private PageTable(AliServerRegistry serverRegistry, @Nullable LootTable lootTable, ResourceLocation location, Map<ResourceLocation, LootTable> fakeLootTables, long @Nullable [] plainNodeNsBox) {
+            this.serverRegistry = serverRegistry;
+            this.lootTable = lootTable;
+            this.location = location;
+            this.fakeLootTables = fakeLootTables;
+            this.plainNodeNsBox = plainNodeNsBox;
+        }
+
+        @NotNull
+        private LootTableNode getPlainNode() {
+            if (this.plainNode == null) {
+                long t = this.plainNodeNsBox != null ? System.nanoTime() : 0L;
+                this.plainNode = (LootTableNode) this.serverRegistry.parseTable(Collections.emptyList(), Objects.requireNonNull(this.lootTable));
+                if (this.plainNodeNsBox != null) {
+                    this.plainNodeNsBox[0] += System.nanoTime() - t;
+                }
+            }
+            return this.plainNode;
+        }
+
+        @NotNull
+        private List<IDataNode> getFakePools() {
+            if (this.fakePools == null) {
+                this.fakePools = getFakeLootPools(this.location, this.serverRegistry, this.fakeLootTables);
+            }
+            return this.fakePools;
+        }
+
+        @NotNull
+        private List<ItemStack> getItems() {
+            if (this.items == null) {
+                ArrayList<ItemStack> collected = new ArrayList<>();
+                try {
+                    if (this.lootTable != null) {
+                        collectItemsInto(this.getPlainNode(), collected);
+                    }
+                    for (IDataNode node : this.getFakePools()) {
+                        collectItemsInto(node, collected);
+                    }
+                } catch (Throwable e) {
+                    ALI_LOGGER.warn("Failed to collect items of loot table {} with error {}", this.location, e.getMessage(), e);
+                }
+                this.items = collected;
+            }
+            return this.items;
+        }
+    }
+}

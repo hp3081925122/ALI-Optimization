@@ -1,0 +1,49 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.hp.aliopt.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "plugin": "com.hp.aliopt.AlioptMixinPlugin",
+  "mixins": [
+    "accessor.AbstractServerAccessor",
+    "accessor.AliServerRegistryAccessor",
+    "accessor.CompositeConditionAccessor",
+    "accessor.CoreClientRegistryAccessor",
+    "accessor.EnchantRandomlyFunctionAccessor",
+    "accessor.LootContextAccessor",
+    "accessor.LootItemAccessor",
+    "accessor.LootPoolAccessor",
+    "accessor.LootPoolEntryAccessor",
+    "accessor.LootPoolSingletonAccessor",
+    "accessor.LootTableAccessor",
+    "accessor.LootTableIdConditionAccessor",
+    "accessor.NestedLootTableAccessor",
+    "accessor.TooltipNodeInvoker",
+    "MixinAbstractServer",
+    "MixinAliServerRegistry",
+    "MixinBlockLootCategory",
+    "MixinCorePluginManager",
+    "MixinEntityClasses",
+    "MixinEntityLootCategory",
+    "MixinGameplayLootCategory",
+    "MixinGenericTooltipUtils",
+    "MixinGlobalLootModifierUtils",
+    "MixinLootContext",
+    "MixinLootContextProbe",
+    "MixinMissingTooltipUtils",
+    "MixinNeoForgePlugin",
+    "MixinNetworkUtils",
+    "MixinNodeUtils",
+    "MixinTooltipNodePalette",
+    "MixinTooltipUtils"
+  ],
+  "client": [
+    "client.MixinGenericUtils",
+    "client.MixinLootDataReader",
+    "client.jei.MixinJeiBaseLoot",
+    "client.jei.MixinJeiTradeLoot"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}
