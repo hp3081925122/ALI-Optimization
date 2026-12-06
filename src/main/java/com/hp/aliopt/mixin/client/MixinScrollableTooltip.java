@@ -27,7 +27,7 @@ public abstract class MixinScrollableTooltip {
     private List<TooltipLine> lines;
 
     @Shadow
-    private int getCapacity() {
+    private int getCapacity(Font font) {
         throw new AssertionError();
     }
 
@@ -43,7 +43,7 @@ public abstract class MixinScrollableTooltip {
             return;
         }
         int wrapWidth = Math.max(1, Minecraft.getInstance().getWindow().getGuiScaledWidth() - 8);
-        int capacity = this.getCapacity();
+        int capacity = this.getCapacity(font);
         this.aliopt$pendingWrapWidth = wrapWidth;
         this.aliopt$pendingCapacity = capacity;
         Object cached = ClientRenderOptHelper.getCachedScrollLayout(this.lines, font, wrapWidth, capacity);

@@ -1,4 +1,4 @@
-// 当前文件只保留最小的 NeoForge ModDevGradle 开发、构建和运行配置。
+// 当前文件只保留最小的 NeoForge ModDevGradle 开发、构建和运行配置（Minecraft 26.1.2）。
 plugins {
     id 'java-library'
     id 'eclipse'
@@ -19,20 +19,13 @@ repositories {
             includeGroup 'curse.maven'
         }
     }
-    maven {
-        name = 'TerraformersMC'
-        url = 'https://maven.terraformersmc.com/releases/'
-        content {
-            includeGroup 'dev.emi'
-        }
-    }
 }
 
 base {
     archivesName = "${project.mod_id}-${project.minecraft_version}-neoforge"
 }
 
-java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+java.toolchain.languageVersion = JavaLanguageVersion.of(25)
 
 neoForge {
     version = project.neo_version
@@ -59,8 +52,13 @@ neoForge {
             systemProperty 'neoforge.enabledGameTestNamespaces', project.mod_id
         }
 
-        data {
-            data()
+        clientData {
+            clientData()
+            programArguments.addAll '--mod', project.mod_id, '--all', '--output', file('src/generated/resources/').getAbsolutePath(), '--existing', file('src/main/resources/').getAbsolutePath()
+        }
+
+        serverData {
+            serverData()
             programArguments.addAll '--mod', project.mod_id, '--all', '--output', file('src/generated/resources/').getAbsolutePath(), '--existing', file('src/main/resources/').getAbsolutePath()
         }
     }
@@ -75,16 +73,14 @@ neoForge {
 sourceSets.main.resources { srcDir 'src/generated/resources' }
 
 dependencies {
-    implementation "curse.maven:advanced-core-info-1661923:9817262"
-    implementation "curse.maven:advanced-loot-info-1205426:9817268"
-    implementation "curse.maven:jei-238222:8792638"
-    // 仅编译期引入 EMI API 以支持可选兼容 Mixin（运行时由 AlioptMixinPlugin 检测，绝不写入 neoforge.mods.toml）
-    compileOnly "dev.emi:emi-neoforge:1.1.24+1.21.1:api"
+    implementation "curse.maven:advanced-core-info-1661923:9817447"
+    implementation "curse.maven:advanced-loot-info-1205426:9817451"
+    implementation "curse.maven:jei-238222:8771077"
     // Just Enough Characters 为客户端专用模组，runServer 时自动排除以避免专用服务端加载失败
     if (!gradle.startParameter.taskNames.any { it.toLowerCase().contains('server') }) {
-        implementation "curse.maven:just-enough-characters-250702:8117474"
+        implementation "curse.maven:just-enough-characters-250702:8413185"
     }
-    implementation "curse.maven:jade-324717:8591319"
+    implementation "curse.maven:jade-324717:8651070"
 }
 
 tasks.withType(ProcessResources).configureEach {
@@ -123,6 +119,6 @@ publishing {
 }
 
 tasks.withType(JavaCompile).configureEach {
-    options.release = 21
+    options.release = 25
     options.encoding = 'UTF-8'
 }

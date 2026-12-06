@@ -3,7 +3,7 @@ package com.hp.aliopt.mixin;
 import com.hp.aliopt.opt.NumberExprOptHelper;
 import com.yanny.aci.api.NumberExpr;
 import net.minecraft.network.FriendlyByteBuf;
-import net.minecraft.resources.ResourceLocation;
+import net.minecraft.resources.Identifier;
 import org.jetbrains.annotations.NotNull;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
@@ -34,7 +34,7 @@ public interface MixinNumberExpr {
      */
     @Overwrite
     @NotNull
-    static NumberExpr fn(ResourceLocation id, NumberExpr... args) {
+    static NumberExpr fn(Identifier id, NumberExpr... args) {
         return NumberExprOptHelper.fn(id, args);
     }
 
@@ -44,7 +44,7 @@ public interface MixinNumberExpr {
      */
     @Overwrite
     @NotNull
-    static NumberExpr fn(ResourceLocation id, List<NumberExpr> args) {
+    static NumberExpr fn(Identifier id, List<NumberExpr> args) {
         return NumberExprOptHelper.fn(id, args);
     }
 

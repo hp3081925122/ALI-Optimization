@@ -13,9 +13,9 @@ import mezz.jei.api.gui.widgets.IRecipeExtrasBuilder;
 import mezz.jei.api.gui.widgets.IRecipeWidget;
 import mezz.jei.api.recipe.IFocusGroup;
 import mezz.jei.api.recipe.RecipeIngredientRole;
+import net.minecraft.core.Holder;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.item.SpawnEggItem;
 import net.minecraft.world.level.block.Block;
 import org.jetbrains.annotations.Nullable;
 import org.spongepowered.asm.mixin.Mixin;
@@ -40,6 +40,7 @@ import java.util.Set;
 public abstract class MixinJeiTradeLoot {
     @Unique
     private static final ThreadLocal<@Nullable Map<String, IRecipeSlotDrawable>> ALIOPT_TRADE_SLOTS = new ThreadLocal<>();
+
     @Inject(
             method = "setRecipe(Lmezz/jei/api/gui/builder/IRecipeLayoutBuilder;Lcom/yanny/ali/jei/compatibility/jei/RecipeHolder;Lmezz/jei/api/recipe/IFocusGroup;)V",
             at = @At("HEAD"),
@@ -58,17 +59,17 @@ public abstract class MixinJeiTradeLoot {
         if (!outputs.isEmpty()) {
             builder.addInvisibleIngredients(RecipeIngredientRole.OUTPUT).addItemStacks(outputs);
         }
-        SpawnEggItem spawnEgg = Services.getPlatform().getSpawnEggItem(trade.entityType());
+        Item spawnEgg = Services.getPlatform().getSpawnEggItem(trade.entityType()).map(Holder::value).orElse(null);
         if (spawnEgg != null) {
-            builder.addSlot(RecipeIngredientRole.CATALYST).addItemLike(spawnEgg);
+            builder.addSlot(RecipeIngredientRole.CRAFTING_STATION).add(spawnEgg);
         }
         Set<Block> pois = trade.pois();
         for (Block poi : pois) {
-            builder.addInputSlot().addItemLike(poi);
+            builder.addInputSlot().add(poi);
         }
         Set<Item> accepts = trade.accepts();
         for (Item item : accepts) {
-            builder.addInputSlot().addItemLike(item);
+            builder.addInputSlot().add(item);
         }
         ci.cancel();
     }

@@ -15,7 +15,7 @@ import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
-import java.util.function.Predicate;
+import java.util.function.BiPredicate;
 
 /**
  * 修复 REI 兼容层注册期的 O(N^2) 配方归属谓词（C3）：
@@ -25,34 +25,34 @@ import java.util.function.Predicate;
 @Mixin(targets = "com.yanny.ali.rei.compatibility.ReiCompatibility", remap = false)
 public abstract class MixinReiCompatibility {
     @Inject(method = "blockPredicate", at = @At("HEAD"), cancellable = true)
-    private static void aliopt$fastBlockPredicate(List<BlockLootType> lootTypes, CallbackInfoReturnable<Predicate<Object>> cir) {
+    private static void aliopt$fastBlockPredicate(List<BlockLootType> lootTypes, CallbackInfoReturnable<BiPredicate<Object, ?>> cir) {
         if (AlioptConfig.enableViewerCompatOpt()) {
             Set<Object> set = aliopt$toIdentitySet(lootTypes);
-            cir.setReturnValue(o -> o instanceof BlockLootType && set.contains(o));
+            cir.setReturnValue((o, r) -> o instanceof BlockLootType && set.contains(o));
         }
     }
 
     @Inject(method = "entityPredicate", at = @At("HEAD"), cancellable = true)
-    private static void aliopt$fastEntityPredicate(List<EntityLootType> lootTypes, CallbackInfoReturnable<Predicate<Object>> cir) {
+    private static void aliopt$fastEntityPredicate(List<EntityLootType> lootTypes, CallbackInfoReturnable<BiPredicate<Object, ?>> cir) {
         if (AlioptConfig.enableViewerCompatOpt()) {
             Set<Object> set = aliopt$toIdentitySet(lootTypes);
-            cir.setReturnValue(o -> o instanceof EntityLootType && set.contains(o));
+            cir.setReturnValue((o, r) -> o instanceof EntityLootType && set.contains(o));
         }
     }
 
     @Inject(method = "gameplayPredicate", at = @At("HEAD"), cancellable = true)
-    private static void aliopt$fastGameplayPredicate(List<GameplayLootType> lootTypes, CallbackInfoReturnable<Predicate<Object>> cir) {
+    private static void aliopt$fastGameplayPredicate(List<GameplayLootType> lootTypes, CallbackInfoReturnable<BiPredicate<Object, ?>> cir) {
         if (AlioptConfig.enableViewerCompatOpt()) {
             Set<Object> set = aliopt$toIdentitySet(lootTypes);
-            cir.setReturnValue(o -> o instanceof GameplayLootType && set.contains(o));
+            cir.setReturnValue((o, r) -> o instanceof GameplayLootType && set.contains(o));
         }
     }
 
     @Inject(method = "tradePredicate", at = @At("HEAD"), cancellable = true)
-    private static void aliopt$fastTradePredicate(List<TradeLootType> lootTypes, CallbackInfoReturnable<Predicate<Object>> cir) {
+    private static void aliopt$fastTradePredicate(List<TradeLootType> lootTypes, CallbackInfoReturnable<BiPredicate<Object, ?>> cir) {
         if (AlioptConfig.enableViewerCompatOpt()) {
             Set<Object> set = aliopt$toIdentitySet(lootTypes);
-            cir.setReturnValue(o -> o instanceof TradeLootType && set.contains(o));
+            cir.setReturnValue((o, r) -> o instanceof TradeLootType && set.contains(o));
         }
     }
 

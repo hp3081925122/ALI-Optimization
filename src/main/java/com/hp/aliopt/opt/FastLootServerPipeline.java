@@ -53,16 +53,19 @@ import com.yanny.ali.plugin.glm.Match;
 import com.yanny.ali.plugin.glm.PageMatch;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
-import net.minecraft.core.HolderGetter;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.RegistryFriendlyByteBuf;
-import net.minecraft.resources.ResourceLocation;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.ReloadableServerRegistries;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.util.context.ContextKeySet;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.Mob;
@@ -70,7 +73,6 @@ import net.minecraft.world.entity.ai.attributes.DefaultAttributes;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.Block;
-import net.minecraft.world.level.storage.loot.BuiltInLootTables;
 import net.minecraft.world.level.storage.loot.LootPool;
 import net.minecraft.world.level.storage.loot.LootTable;
 import net.minecraft.world.level.storage.loot.entries.AlternativesEntry;
@@ -82,7 +84,6 @@ import net.minecraft.world.level.storage.loot.entries.NestedLootTable;
 import net.minecraft.world.level.storage.loot.entries.SequentialEntry;
 import net.minecraft.world.level.storage.loot.entries.TagEntry;
 import net.minecraft.world.level.storage.loot.functions.LootItemFunction;
-import net.minecraft.world.level.storage.loot.parameters.LootContextParamSet;
 import net.minecraft.world.level.storage.loot.parameters.LootContextParamSets;
 import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
 import net.minecraft.world.level.storage.loot.providers.number.ConstantValue;
@@ -169,7 +170,7 @@ public final class FastLootServerPipeline {
         AliConfig config = PluginManager.getInstance().commonRegistry.getConfiguration();
         ServerLevel serverLevel = serverRegistry.getServerLevel();
         RegistryAccess registryAccess = serverLevel.registryAccess();
-        HolderGetter.Provider lootLookup = manager.lookup();
+        HolderLookup.Provider lootLookup = manager.lookup();
         boolean isDedicated = serverLevel.getServer().isDedicatedServer();
 
         List<LootDataChunkMessage> chunks = ((AbstractServerAccessor) (Object) server).aliopt$getChunks();
@@ -185,7 +186,7 @@ public final class FastLootServerPipeline {
         try {
             snapshot = runServerThreadPhase(server, manager, serverRegistry, config, serverLevel, registryAccess, lootLookup, isDedicated, totalStart);
         } catch (Throwable t) {
-            server.getFakeLootDataManager().clearLootTables();
+            server.getFakeLootDataManager(lootLookup).clearLootTables();
             serverRegistry.clearCaches();
             TooltipContext.clearPalette();
             throw t;
@@ -223,7 +224,7 @@ public final class FastLootServerPipeline {
         long gen = GENERATION.get();
         CompletableFuture<Void> pending = currentBuildFuture;
         if (pending != null && !pending.isDone()) {
-            MinecraftServer mcServer = serverPlayer.server;
+            MinecraftServer mcServer = serverPlayer.level().getServer();
             if (AlioptConfig.enableDiagnosticTimingLog()) {
                 Aliopt.LOGGER.info("[aliopt] Loot build still in progress when {} requested sync, deferring send without blocking server thread", serverPlayer.getScoreboardName());
             }
@@ -290,13 +291,13 @@ public final class FastLootServerPipeline {
             AliConfig config,
             ServerLevel serverLevel,
             RegistryAccess registryAccess,
-            HolderGetter.Provider lootLookup,
+            HolderLookup.Provider lootLookup,
             boolean isDedicated,
             long totalStart
     ) {
-        Map<ResourceLocation, LootTable> lootTables = collectLootTables(manager);
-        HashMap<ResourceLocation, LootTable> unprocessedLootTables = new HashMap<>(lootTables);
-        HashMap<ResourceLocation, LootTable> fakeLootTables = new HashMap<>(server.getFakeLootDataManager().getLootTables());
+        Map<Identifier, LootTable> lootTables = collectLootTables(manager);
+        HashMap<Identifier, LootTable> unprocessedLootTables = new HashMap<>(lootTables);
+        HashMap<Identifier, LootTable> fakeLootTables = new HashMap<>(server.getFakeLootDataManager(lootLookup).getLootTables());
 
         List<ILootModifier<?>> lootModifiers = serverRegistry.getLootModifiers();
         List<IPageLootModifier> pageLootModifiers = serverRegistry.getPageLootModifiers();
@@ -318,7 +319,7 @@ public final class FastLootServerPipeline {
         }
 
         lootTables.forEach(serverRegistry::addLootTable);
-        Set<ResourceLocation> referencedLootTables = collectReferencedLootTables(serverRegistry, lootTables, fakeLootTables);
+        Set<Identifier> referencedLootTables = collectReferencedLootTables(serverRegistry, lootTables, fakeLootTables);
 
         boolean offloadLegacy = AlioptConfig.enableLegacyModifierOpt() && !lootModifiers.isEmpty();
         LegacyLootModifierIndex.EntityIndex entityIndex = offloadLegacy
@@ -342,7 +343,7 @@ public final class FastLootServerPipeline {
         if (!AlioptConfig.skipUnregisteredTraderScan()) {
             logUnregisteredTraders(serverRegistry, config, serverLevel);
         }
-        HashMap<ResourceLocation, IDataNode> tradeNodes = new HashMap<>(processTrades(serverRegistry, config));
+        HashMap<Identifier, IDataNode> tradeNodes = new HashMap<>(processTrades(serverRegistry, config));
 
         return new PhaseOneSnapshot(
                 pages,
@@ -417,7 +418,7 @@ public final class FastLootServerPipeline {
                 eagerLootModifiers = eager;
             }
 
-            Set<LootContextParamSet> allParamSets = Collections.newSetFromMap(new IdentityHashMap<>());
+            Set<ContextKeySet> allParamSets = Collections.newSetFromMap(new IdentityHashMap<>());
             for (PendingPage p : snap.pages) {
                 allParamSets.add(p.page.paramSet());
             }
@@ -476,7 +477,7 @@ public final class FastLootServerPipeline {
                     eagerLootModifiers.size(), snap.pages.size(), System.currentTimeMillis() - evaluationStart);
 
             long buildStart = System.currentTimeMillis();
-            Map<ResourceLocation, IDataNode> lootNodes = buildPages(
+            Map<Identifier, IDataNode> lootNodes = buildPages(
                     serverRegistry, config, spawnInfo, snap.pages, snap.fakeLootTables,
                     pageLootModifiers, lazyLootModifiers, lazyIndex, boundLootModifiers, attachedLootModifiers, gen
             );
@@ -566,7 +567,7 @@ public final class FastLootServerPipeline {
                 GlmOptimizationEngine.unbindProbe();
             }
             ParseOptHelper.clearServerCaches();
-            server.getFakeLootDataManager().clearLootTables();
+            server.getFakeLootDataManager(snap.lootLookup).clearLootTables();
             serverRegistry.clearCaches();
             TooltipContext.clearPalette();
         }
@@ -577,24 +578,31 @@ public final class FastLootServerPipeline {
     }
 
     @NotNull
-    private static Map<ResourceLocation, LootTable> collectLootTables(ReloadableServerRegistries.Holder manager) {
-        HashMap<ResourceLocation, LootTable> lootTables = new HashMap<>(4096);
-        manager.get().lookup(Registries.LOOT_TABLE).ifPresent(lookup ->
-                lookup.listElements().forEach(ref -> lootTables.put(ref.key().location(), ref.value())));
+    private static Map<Identifier, LootTable> collectLootTables(ReloadableServerRegistries.Holder manager) {
+        HashMap<Identifier, LootTable> lootTables = new HashMap<>(4096);
+        manager.lookup().lookup(Registries.LOOT_TABLE).ifPresent(lookup -> {
+            if (lookup instanceof Registry<LootTable> registry) {
+                for (Map.Entry<ResourceKey<LootTable>, LootTable> e : registry.entrySet()) {
+                    lootTables.put(e.getKey().identifier(), e.getValue());
+                }
+            } else {
+                lookup.listElements().forEach(ref -> lootTables.put(ref.key().identifier(), ref.value()));
+            }
+        });
         return lootTables;
     }
 
     private static void collectBlockPages(
             AliConfig config,
-            Map<ResourceLocation, LootTable> lootTables,
+            Map<Identifier, LootTable> lootTables,
             List<ILootModifier<?>> blockLootModifiers,
             List<ILootModifier<?>> lootTableLootModifiers,
             List<ILootModifier<?>> unboundedLootModifiers,
             List<PendingPage> pages
     ) {
-        LinkedHashMap<ResourceLocation, List<Block>> blocksByLootTable = new LinkedHashMap<>(16384);
+        LinkedHashMap<Identifier, List<Block>> blocksByLootTable = new LinkedHashMap<>(16384);
         for (Block block : BuiltInRegistries.BLOCK) {
-            ResourceLocation location = Utils.getLootTableKey(block);
+            Identifier location = Utils.getLootTableKey(block);
             if (location == null) {
                 continue;
             }
@@ -605,8 +613,8 @@ public final class FastLootServerPipeline {
         boolean hasTableMods = !lootTableLootModifiers.isEmpty();
         boolean hasUnbounded = !unboundedLootModifiers.isEmpty();
 
-        for (Map.Entry<ResourceLocation, List<Block>> entry : blocksByLootTable.entrySet()) {
-            ResourceLocation location = entry.getKey();
+        for (Map.Entry<Identifier, List<Block>> entry : blocksByLootTable.entrySet()) {
+            Identifier location = entry.getKey();
             List<Block> rawBlocks = entry.getValue();
             List<Block> blocks;
             if (rawBlocks.size() == 1) {
@@ -678,7 +686,7 @@ public final class FastLootServerPipeline {
         return false;
     }
 
-    private static boolean isGameplayShown(List<GameplayLootCategory> categories, ResourceLocation location) {
+    private static boolean isGameplayShown(List<GameplayLootCategory> categories, Identifier location) {
         for (int i = 0; i < categories.size(); ++i) {
             GameplayLootCategory c = categories.get(i);
             if (c.validate(location)) {
@@ -688,7 +696,7 @@ public final class FastLootServerPipeline {
         return false;
     }
 
-    private static boolean isTradeShown(List<TradeLootCategory> categories, ResourceLocation location) {
+    private static boolean isTradeShown(List<TradeLootCategory> categories, Identifier location) {
         for (int i = 0; i < categories.size(); ++i) {
             TradeLootCategory c = categories.get(i);
             if (c.validate(location)) {
@@ -702,25 +710,25 @@ public final class FastLootServerPipeline {
             AliServerRegistry serverRegistry,
             AliConfig config,
             ServerLevel level,
-            Map<ResourceLocation, LootTable> lootTables,
-            Map<ResourceLocation, LootTable> fakeLootTables,
+            Map<Identifier, LootTable> lootTables,
+            Map<Identifier, LootTable> fakeLootTables,
             List<ILootModifier<?>> entityLootModifiers,
             @Nullable LegacyLootModifierIndex.EntityIndex entityIndex,
             List<ILootModifier<?>> lootTableLootModifiers,
             List<ILootModifier<?>> unboundedLootModifiers,
             boolean hasPageLootModifiers,
-            Set<ResourceLocation> referencedLootTables,
+            Set<Identifier> referencedLootTables,
             List<PendingPage> pages
     ) {
         EntityLootTableResolver resolver = new EntityLootTableResolver(serverRegistry, level, serverRegistry.getEntityLootTables(), referencedLootTables);
-        HashSet<ResourceLocation> candidates = new HashSet<>(lootTables.keySet());
-        HashSet<ResourceLocation> disabledLootTables = new HashSet<>();
-        HashSet<ResourceLocation> disabledEntitiesSet = new HashSet<>(config.disabledEntities);
+        HashSet<Identifier> candidates = new HashSet<>(lootTables.keySet());
+        HashSet<Identifier> disabledLootTables = new HashSet<>();
+        HashSet<Identifier> disabledEntitiesSet = new HashSet<>(config.disabledEntities);
         candidates.addAll(fakeLootTables.keySet());
         if (!entityLootModifiers.isEmpty() || hasPageLootModifiers) {
             for (EntityType<?> entityType : BuiltInRegistries.ENTITY_TYPE) {
                 if (DefaultAttributes.hasSupplier(entityType)) {
-                    candidates.add(entityType.getDefaultLootTable().location());
+                    entityType.getDefaultLootTable().ifPresent(key -> candidates.add(key.identifier()));
                 }
             }
         }
@@ -731,7 +739,7 @@ public final class FastLootServerPipeline {
         boolean hasUnbounded = !unboundedLootModifiers.isEmpty();
 
         for (EntityLootTableResolver.EntityPage entityPage : resolver.resolveAll(candidates)) {
-            ResourceLocation location = entityPage.id();
+            Identifier location = entityPage.id();
             List<EntityType<?>> pageTypes = entityPage.types();
             boolean allDisabled = !pageTypes.isEmpty();
             for (int i = 0; i < pageTypes.size(); ++i) {
@@ -805,7 +813,7 @@ public final class FastLootServerPipeline {
 
     private static void collectGameplayPages(
             AliConfig config,
-            Map<ResourceLocation, LootTable> lootTables,
+            Map<Identifier, LootTable> lootTables,
             List<ILootModifier<?>> lootTableLootModifiers,
             List<ILootModifier<?>> unboundedLootModifiers,
             List<PendingPage> pages
@@ -814,8 +822,8 @@ public final class FastLootServerPipeline {
         boolean hasTableMods = !lootTableLootModifiers.isEmpty();
         boolean hasUnbounded = !unboundedLootModifiers.isEmpty();
 
-        for (Map.Entry<ResourceLocation, LootTable> entry : lootTables.entrySet()) {
-            ResourceLocation location = entry.getKey();
+        for (Map.Entry<Identifier, LootTable> entry : lootTables.entrySet()) {
+            Identifier location = entry.getKey();
             if (!isGameplayShown(categories, location)) {
                 continue;
             }
@@ -890,12 +898,12 @@ public final class FastLootServerPipeline {
     }
 
     @NotNull
-    private static Map<ResourceLocation, IDataNode> buildPages(
+    private static Map<Identifier, IDataNode> buildPages(
             AliServerRegistry serverRegistry,
             AliConfig config,
             @Nullable SpawnInfo spawnInfo,
             List<PendingPage> pages,
-            Map<ResourceLocation, LootTable> fakeLootTables,
+            Map<Identifier, LootTable> fakeLootTables,
             List<IPageLootModifier> pageLootModifiers,
             List<IPageLootModifier> lazyLootModifiers,
             @Nullable GlmOptimizationEngine.GlmIndex lazyIndex,
@@ -903,13 +911,13 @@ public final class FastLootServerPipeline {
             Set<Object> attachedLootModifiers,
             long gen
     ) {
-        HashMap<ResourceLocation, IDataNode> lootNodes = new HashMap<>(16384);
+        HashMap<Identifier, IDataNode> lootNodes = new HashMap<>(16384);
         IdentityHashMap<IPageLootModifier, Integer> modifierOrder = new IdentityHashMap<>(pageLootModifiers.size() * 2);
         for (int i = 0; i < pageLootModifiers.size(); ++i) {
             modifierOrder.put(pageLootModifiers.get(i), i);
         }
-        Set<ResourceLocation> defaultFunctions = new HashSet<>(config.defaultBlockLootFunctions);
-        Set<ResourceLocation> defaultConditions = new HashSet<>(config.defaultBlockLootConditions);
+        Set<Identifier> defaultFunctions = new HashSet<>(config.defaultBlockLootFunctions);
+        Set<Identifier> defaultConditions = new HashSet<>(config.defaultBlockLootConditions);
         boolean hideDefaultBlockLoot = config.hideDefaultBlockLoot;
         boolean hasLazy = !lazyLootModifiers.isEmpty();
 
@@ -930,7 +938,7 @@ public final class FastLootServerPipeline {
             }
             PendingPage pending = pages.get(pIdx);
             LootPage page = pending.page;
-            ResourceLocation location = page.tableId();
+            Identifier location = page.tableId();
             TooltipContext.set(location);
             try {
                 boolean preferPlainNode = pending.lootTable != null
@@ -989,7 +997,7 @@ public final class FastLootServerPipeline {
                 }
                 if (pending.kind == PageKind.BLOCK && noneEmptyBlockTable(page.blocks())) {
                     ALI_LOGGER.debug("Missing block loot table for {}", location);
-                } else if (pending.kind == PageKind.ENTITY && !location.equals(BuiltInLootTables.EMPTY.location())) {
+                } else if (pending.kind == PageKind.ENTITY) {
                     ALI_LOGGER.debug("Missing entity loot table for {}", location);
                 }
             } catch (Throwable e) {
@@ -1203,8 +1211,8 @@ public final class FastLootServerPipeline {
 
     private static boolean anyDefaultBlockDrop(
             AliServerRegistry serverRegistry,
-            Set<ResourceLocation> defaultFunctions,
-            Set<ResourceLocation> defaultConditions,
+            Set<Identifier> defaultFunctions,
+            Set<Identifier> defaultConditions,
             List<Block> blocks,
             @Nullable LootTable lootTable
     ) {
@@ -1221,8 +1229,8 @@ public final class FastLootServerPipeline {
 
     private static boolean isDefaultBlockDrop(
             AliServerRegistry serverRegistry,
-            Set<ResourceLocation> defaultFunctions,
-            Set<ResourceLocation> defaultConditions,
+            Set<Identifier> defaultFunctions,
+            Set<Identifier> defaultConditions,
             Block block,
             LootTable lootTable
     ) {
@@ -1284,18 +1292,18 @@ public final class FastLootServerPipeline {
         return isIgnoredConditions(defaultConditions, ((LootPoolEntryAccessor) (Object) lootItem).aliopt$getConditions());
     }
 
-    private static boolean isIgnoredFunctions(Set<ResourceLocation> allowed, List<LootItemFunction> functions) {
+    private static boolean isIgnoredFunctions(Set<Identifier> allowed, List<LootItemFunction> functions) {
         for (int i = 0; i < functions.size(); ++i) {
-            if (!allowed.contains(BuiltInRegistries.LOOT_FUNCTION_TYPE.getKey(functions.get(i).getType()))) {
+            if (!allowed.contains(BuiltInRegistries.LOOT_FUNCTION_TYPE.getKey(functions.get(i).codec()))) {
                 return false;
             }
         }
         return true;
     }
 
-    private static boolean isIgnoredConditions(Set<ResourceLocation> allowed, List<LootItemCondition> conditions) {
+    private static boolean isIgnoredConditions(Set<Identifier> allowed, List<LootItemCondition> conditions) {
         for (int i = 0; i < conditions.size(); ++i) {
-            if (!allowed.contains(BuiltInRegistries.LOOT_CONDITION_TYPE.getKey(conditions.get(i).getType()))) {
+            if (!allowed.contains(BuiltInRegistries.LOOT_CONDITION_TYPE.getKey(conditions.get(i).codec()))) {
                 return false;
             }
         }
@@ -1308,7 +1316,7 @@ public final class FastLootServerPipeline {
 
     private static boolean noneEmptyBlockTable(List<Block> blocks) {
         for (int i = 0; i < blocks.size(); ++i) {
-            if (blocks.get(i).getLootTable().equals(BuiltInLootTables.EMPTY)) {
+            if (blocks.get(i).getLootTable().isEmpty()) {
                 return false;
             }
         }
@@ -1346,7 +1354,12 @@ public final class FastLootServerPipeline {
             return false;
         }
         if (node instanceof IItemNode itemNode) {
-            return !itemNode.getItems().isEmpty();
+            List<ItemStack> items = itemNode.getItems();
+            for (int i = 0; i < items.size(); ++i) {
+                if (!items.get(i).isEmpty()) {
+                    return true;
+                }
+            }
         }
         return false;
     }
@@ -1385,11 +1398,11 @@ public final class FastLootServerPipeline {
     }
 
     @NotNull
-    private static Map<ResourceLocation, IDataNode> removeEmptyLootTable(AliServerRegistry serverRegistry, Map<ResourceLocation, IDataNode> lootNodes) {
-        HashMap<ResourceLocation, IDataNode> result = new HashMap<>(lootNodes.size());
+    private static Map<Identifier, IDataNode> removeEmptyLootTable(AliServerRegistry serverRegistry, Map<Identifier, IDataNode> lootNodes) {
+        HashMap<Identifier, IDataNode> result = new HashMap<>(lootNodes.size());
         int emptyLootTables = 0;
         int injectedLootTables = 0;
-        for (Map.Entry<ResourceLocation, IDataNode> entry : lootNodes.entrySet()) {
+        for (Map.Entry<Identifier, IDataNode> entry : lootNodes.entrySet()) {
             IDataNode node = entry.getValue();
             NodeUtils.replaceEmptyItems(node);
             if (node instanceof ListNode listNode) {
@@ -1409,19 +1422,20 @@ public final class FastLootServerPipeline {
         return result;
     }
 
-    private static void addEntitiesWithoutLoot(AliConfig config, SpawnInfo spawnInfo, Map<ResourceLocation, IDataNode> lootNodes) {
+    private static void addEntitiesWithoutLoot(AliConfig config, SpawnInfo spawnInfo, Map<Identifier, IDataNode> lootNodes) {
         Set<EntityType<?>> shownEntities = Collections.newSetFromMap(new IdentityHashMap<>());
         for (IDataNode n : lootNodes.values()) {
             if (n instanceof EntityLootTableNode en) {
                 shownEntities.add(en.getEntityType());
             }
         }
-        Set<ResourceLocation> disabledEntitiesSet = new HashSet<>(config.disabledEntities);
+        Set<Identifier> disabledEntitiesSet = new HashSet<>(config.disabledEntities);
         int addedEntities = 0;
         for (EntityType<?> entityType : spawnInfo.getEntityTypes()) {
             try {
-                ResourceLocation location = entityType.getDefaultLootTable().location();
-                if (shownEntities.contains(entityType)
+                Identifier location = entityType.getDefaultLootTable().map(ResourceKey::identifier).orElse(null);
+                if (location == null
+                        || shownEntities.contains(entityType)
                         || lootNodes.containsKey(location)
                         || disabledEntitiesSet.contains(BuiltInRegistries.ENTITY_TYPE.getKey(entityType))
                         || !isEntityShown(config.entityCategories, entityType)) {
@@ -1453,11 +1467,11 @@ public final class FastLootServerPipeline {
     }
 
     @NotNull
-    private static Map<ResourceLocation, IDataNode> processTrades(AliServerRegistry serverRegistry, AliConfig config) {
-        HashMap<ResourceLocation, IDataNode> nodes = new HashMap<>();
+    private static Map<Identifier, IDataNode> processTrades(AliServerRegistry serverRegistry, AliConfig config) {
+        HashMap<Identifier, IDataNode> nodes = new HashMap<>();
         List<TradeLootCategory> categories = config.tradeCategories;
-        for (Map.Entry<ResourceLocation, AliServerRegistry.Trades> entry : serverRegistry.getTrades().entrySet()) {
-            ResourceLocation location = entry.getKey();
+        for (Map.Entry<Identifier, AliServerRegistry.Trades> entry : serverRegistry.getTrades().entrySet()) {
+            Identifier location = entry.getKey();
             TooltipContext.set(location);
             try {
                 if (isTradeShown(categories, location)) {
@@ -1477,18 +1491,18 @@ public final class FastLootServerPipeline {
         return nodes;
     }
 
-    private static void writeLootData(AliServerRegistry serverRegistry, RegistryFriendlyByteBuf buf, Map<ResourceLocation, IDataNode> lootNodes) {
+    private static void writeLootData(AliServerRegistry serverRegistry, RegistryFriendlyByteBuf buf, Map<Identifier, IDataNode> lootNodes) {
         int countIndex = buf.writerIndex();
         int successfulNodes = 0;
         buf.writeInt(lootNodes.size());
-        for (Map.Entry<ResourceLocation, IDataNode> entry : lootNodes.entrySet()) {
+        for (Map.Entry<Identifier, IDataNode> entry : lootNodes.entrySet()) {
             int startOfEntry = buf.writerIndex();
             if (AlioptConfig.enableEncodeDecodeOpt()) {
-                WireCodecOptHelper.writeResourceLocation(buf, entry.getKey());
-                WireCodecOptHelper.writeResourceLocation(buf, entry.getValue().getId());
+                WireCodecOptHelper.writeIdentifier(buf, entry.getKey());
+                WireCodecOptHelper.writeIdentifier(buf, entry.getValue().getId());
             } else {
-                buf.writeResourceLocation(entry.getKey());
-                buf.writeResourceLocation(entry.getValue().getId());
+                buf.writeIdentifier(entry.getKey());
+                buf.writeIdentifier(entry.getValue().getId());
             }
             if (NetworkUtils.writeNodeData("ali", serverRegistry, buf, entry.getKey(), entry.getValue())) {
                 ++successfulNodes;
@@ -1507,23 +1521,26 @@ public final class FastLootServerPipeline {
     }
 
     @NotNull
-    private static List<Entity> sampleEntities(EntityLootTableResolver resolver, EntityType<?> type, ResourceLocation lootTable) {
+    private static List<Entity> sampleEntities(EntityLootTableResolver resolver, EntityType<?> type, Identifier lootTable) {
         List<Entity> entities = resolver.getEntities(type);
         ArrayList<Entity> variants = null;
         for (int i = 0; i < entities.size(); ++i) {
             Entity e = entities.get(i);
-            if (e instanceof Mob mob && mob.getLootTable() != null && lootTable.equals(mob.getLootTable().location())) {
-                if (variants == null) {
-                    variants = new ArrayList<>();
+            if (e instanceof Mob mob) {
+                var mobTable = mob.getLootTable();
+                if (mobTable.isPresent() && lootTable.equals(mobTable.get().identifier())) {
+                    if (variants == null) {
+                        variants = new ArrayList<>();
+                    }
+                    variants.add(e);
                 }
-                variants.add(e);
             }
         }
         return variants == null ? entities : variants;
     }
 
     @NotNull
-    private static IDataNode asEntityNode(IDataNode node, ResourceLocation location, List<EntityType<?>> entityTypes, @Nullable SpawnInfo spawnInfo, @Nullable EntityLootTableResolver.PageReason reason) {
+    private static IDataNode asEntityNode(IDataNode node, Identifier location, List<EntityType<?>> entityTypes, @Nullable SpawnInfo spawnInfo, @Nullable EntityLootTableResolver.PageReason reason) {
         if (node instanceof LootTableNode lootTableNode) {
             TooltipNode spawnTooltip = spawnInfo != null ? spawnInfo.getEntityTooltip(entityTypes.getFirst()) : TooltipNode.empty();
             return new EntityLootTableNode(lootTableNode, entityTypes.getFirst(), infoTooltip(location, reason, spawnTooltip));
@@ -1532,7 +1549,7 @@ public final class FastLootServerPipeline {
     }
 
     @NotNull
-    private static TooltipNode infoTooltip(ResourceLocation location, @Nullable EntityLootTableResolver.PageReason reason, TooltipNode spawnTooltip) {
+    private static TooltipNode infoTooltip(Identifier location, @Nullable EntityLootTableResolver.PageReason reason, TooltipNode spawnTooltip) {
         if (reason == null) {
             return spawnTooltip;
         }
@@ -1768,7 +1785,7 @@ public final class FastLootServerPipeline {
                     }
                 }
             }
-            ResourceLocation loc = pending.page.tableId();
+            Identifier loc = pending.page.tableId();
             for (int i = 0; i < lootTableLootModifiers.size(); ++i) {
                 ILootModifier<?> m = lootTableLootModifiers.get(i);
                 if (predicateModifier(m, loc)) {
@@ -1802,7 +1819,7 @@ public final class FastLootServerPipeline {
             LootTable lootTable,
             List<LootItemFunction> inheritedFunctions,
             List<ItemStack> out,
-            @Nullable Set<ResourceLocation> visited,
+            @Nullable Set<Identifier> visited,
             int depth
     ) {
         if (depth > 16) {
@@ -1840,7 +1857,7 @@ public final class FastLootServerPipeline {
             List<LootPoolEntryContainer> entries,
             List<LootItemFunction> inheritedFunctions,
             List<ItemStack> out,
-            @Nullable Set<ResourceLocation> visited,
+            @Nullable Set<Identifier> visited,
             int depth
     ) {
         if (depth > 16) {
@@ -1877,12 +1894,12 @@ public final class FastLootServerPipeline {
                 );
                 var contents = ((NestedLootTableAccessor) (Object) entry).aliopt$getContents();
                 if (contents.left().isPresent()) {
-                    ResourceLocation refId = contents.left().get().location();
+                    Identifier refId = contents.left().get().identifier();
                     LootTable nested = ((AliServerRegistryAccessor) (Object) serverRegistry).aliopt$getLootTableMap().get(refId);
                     if (nested == null) {
                         continue;
                     }
-                    Set<ResourceLocation> seen = visited != null ? visited : new HashSet<>(4);
+                    Set<Identifier> seen = visited != null ? visited : new HashSet<>(4);
                     if (!seen.add(refId)) {
                         continue;
                     }
@@ -1911,17 +1928,23 @@ public final class FastLootServerPipeline {
                 collectItemsInto(n, out);
             }
         } else if (node instanceof IItemNode itemNode) {
-            out.addAll(itemNode.getItems());
+            List<ItemStack> items = itemNode.getItems();
+            for (int i = 0; i < items.size(); ++i) {
+                ItemStack stack = items.get(i);
+                if (!stack.isEmpty()) {
+                    out.add(stack);
+                }
+            }
         }
     }
 
     @NotNull
-    private static Set<ResourceLocation> collectReferencedLootTables(
+    private static Set<Identifier> collectReferencedLootTables(
             AliServerRegistry serverRegistry,
-            Map<ResourceLocation, LootTable> lootTables,
-            Map<ResourceLocation, LootTable> fakeLootTables
+            Map<Identifier, LootTable> lootTables,
+            Map<Identifier, LootTable> fakeLootTables
     ) {
-        HashSet<ResourceLocation> referenced = new HashSet<>(serverRegistry.getLootTableReferences());
+        HashSet<Identifier> referenced = new HashSet<>(serverRegistry.getLootTableReferences());
         for (LootTable lootTable : lootTables.values()) {
             collectReferences(serverRegistry, lootTable, referenced);
         }
@@ -1931,19 +1954,19 @@ public final class FastLootServerPipeline {
         return referenced;
     }
 
-    private static void collectReferences(AliServerRegistry serverRegistry, LootTable lootTable, Set<ResourceLocation> referenced) {
+    private static void collectReferences(AliServerRegistry serverRegistry, LootTable lootTable, Set<Identifier> referenced) {
         List<LootPool> pools = ((LootTableAccessor) (Object) lootTable).aliopt$getPools();
         for (int i = 0; i < pools.size(); ++i) {
             collectReferences(serverRegistry, ((LootPoolAccessor) (Object) pools.get(i)).aliopt$getEntries(), referenced);
         }
     }
 
-    private static void collectReferences(AliServerRegistry serverRegistry, List<LootPoolEntryContainer> entries, Set<ResourceLocation> referenced) {
+    private static void collectReferences(AliServerRegistry serverRegistry, List<LootPoolEntryContainer> entries, Set<Identifier> referenced) {
         for (int i = 0; i < entries.size(); ++i) {
             LootPoolEntryContainer entry = entries.get(i);
             if (entry instanceof NestedLootTable nested) {
                 ((NestedLootTableAccessor) (Object) nested).aliopt$getContents()
-                        .ifLeft(key -> referenced.add(key.location()))
+                        .ifLeft(key -> referenced.add(key.identifier()))
                         .ifRight(lt -> collectReferences(serverRegistry, lt, referenced));
             }
             List<LootPoolEntryContainer> children = serverRegistry.getEntryChildren(serverRegistry, entry);
@@ -1953,7 +1976,7 @@ public final class FastLootServerPipeline {
         }
     }
 
-    private static List<IDataNode> getFakeLootPools(ResourceLocation location, AliServerRegistry serverRegistry, Map<ResourceLocation, LootTable> fakeLootTables) {
+    private static List<IDataNode> getFakeLootPools(Identifier location, AliServerRegistry serverRegistry, Map<Identifier, LootTable> fakeLootTables) {
         LootTable fakeLootTable = fakeLootTables.get(location);
         if (fakeLootTable != null) {
             IDataNode fakeNode = serverRegistry.parseTable(Collections.emptyList(), fakeLootTable);
@@ -1978,7 +2001,7 @@ public final class FastLootServerPipeline {
 
     private record PhaseOneSnapshot(
             List<PendingPage> pages,
-            Map<ResourceLocation, LootTable> fakeLootTables,
+            Map<Identifier, LootTable> fakeLootTables,
             List<ILootModifier<?>> lootModifiers,
             List<ILootModifier<?>> blockLootModifiers,
             List<ILootModifier<?>> lootTableLootModifiers,
@@ -1986,9 +2009,9 @@ public final class FastLootServerPipeline {
             @Nullable LegacyLootModifierIndex.EntityIndex entityIndex,
             boolean offloadLegacy,
             List<IPageLootModifier> pageLootModifiers,
-            Map<ResourceLocation, IDataNode> tradeNodes,
+            Map<Identifier, IDataNode> tradeNodes,
             RegistryAccess registryAccess,
-            HolderGetter.Provider lootLookup,
+            HolderLookup.Provider lootLookup,
             boolean isDedicated,
             long totalStart
     ) {
@@ -2022,8 +2045,8 @@ public final class FastLootServerPipeline {
         private final AliServerRegistry serverRegistry;
         @Nullable
         private final LootTable lootTable;
-        private final ResourceLocation location;
-        private final Map<ResourceLocation, LootTable> fakeLootTables;
+        private final Identifier location;
+        private final Map<Identifier, LootTable> fakeLootTables;
         private final long @Nullable [] plainNodeNsBox;
         private final boolean preferPlainNode;
         @Nullable
@@ -2033,7 +2056,7 @@ public final class FastLootServerPipeline {
         @Nullable
         private List<ItemStack> items;
 
-        private PageTable(AliServerRegistry serverRegistry, @Nullable LootTable lootTable, ResourceLocation location, Map<ResourceLocation, LootTable> fakeLootTables, long @Nullable [] plainNodeNsBox, boolean preferPlainNode) {
+        private PageTable(AliServerRegistry serverRegistry, @Nullable LootTable lootTable, Identifier location, Map<Identifier, LootTable> fakeLootTables, long @Nullable [] plainNodeNsBox, boolean preferPlainNode) {
             this.serverRegistry = serverRegistry;
             this.lootTable = lootTable;
             this.location = location;

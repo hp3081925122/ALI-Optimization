@@ -8,7 +8,7 @@ import net.minecraft.core.Holder;
 import net.minecraft.core.HolderSet;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
-import net.minecraft.resources.ResourceLocation;
+import net.minecraft.resources.Identifier;
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
@@ -207,7 +207,7 @@ public final class LegacyLootModifierIndex {
                             continue;
                         }
                         @SuppressWarnings("unchecked")
-                        Predicate<ResourceLocation> pred = (Predicate<ResourceLocation>) rawPred;
+                        Predicate<Identifier> pred = (Predicate<Identifier>) rawPred;
                         if (bucket == TYPE_UNKNOWN || !verifyTypePredicate(bucket, pred)) {
                             ambiguous.add(predClass);
                             map.remove(predClass);
@@ -252,17 +252,17 @@ public final class LegacyLootModifierIndex {
         };
     }
 
-    private static boolean verifyTypePredicate(int bucket, Predicate<ResourceLocation> pred) {
-        ResourceLocation probeBlock = ResourceLocation.fromNamespaceAndPath("minecraft", "blocks/stone");
-        ResourceLocation probeChest = ResourceLocation.fromNamespaceAndPath("minecraft", "chests/simple_dungeon");
-        ResourceLocation probeEntity = ResourceLocation.fromNamespaceAndPath("minecraft", "entities/zombie");
-        ResourceLocation probeFish = ResourceLocation.fromNamespaceAndPath("minecraft", "gameplay/fishing/fish");
-        ResourceLocation probeEquip = ResourceLocation.fromNamespaceAndPath("minecraft", "equipment/trial_chamber");
-        ResourceLocation probeArch = ResourceLocation.fromNamespaceAndPath("minecraft", "archaeology/desert_well");
-        ResourceLocation probeGift = ResourceLocation.fromNamespaceAndPath("minecraft", "gameplay/hero_of_the_village/armorer_gift");
-        ResourceLocation probeBarter = ResourceLocation.fromNamespaceAndPath("minecraft", "gameplay/piglin_bartering");
-        ResourceLocation probeShear = ResourceLocation.fromNamespaceAndPath("minecraft", "shearing/bogged");
-        ResourceLocation probeOther = ResourceLocation.fromNamespaceAndPath("minecraft", "gameplay/cat_morning_custom");
+    private static boolean verifyTypePredicate(int bucket, Predicate<Identifier> pred) {
+        Identifier probeBlock = Identifier.fromNamespaceAndPath("minecraft", "blocks/stone");
+        Identifier probeChest = Identifier.fromNamespaceAndPath("minecraft", "chests/simple_dungeon");
+        Identifier probeEntity = Identifier.fromNamespaceAndPath("minecraft", "entities/zombie");
+        Identifier probeFish = Identifier.fromNamespaceAndPath("minecraft", "gameplay/fishing/fish");
+        Identifier probeEquip = Identifier.fromNamespaceAndPath("minecraft", "equipment/trial_chamber");
+        Identifier probeArch = Identifier.fromNamespaceAndPath("minecraft", "archaeology/desert_well");
+        Identifier probeGift = Identifier.fromNamespaceAndPath("minecraft", "gameplay/hero_of_the_village/armorer_gift");
+        Identifier probeBarter = Identifier.fromNamespaceAndPath("minecraft", "gameplay/piglin_bartering");
+        Identifier probeShear = Identifier.fromNamespaceAndPath("minecraft", "shearing/bogged");
+        Identifier probeOther = Identifier.fromNamespaceAndPath("minecraft", "gameplay/cat_morning_custom");
         try {
             return switch (bucket) {
                 case TYPE_BLOCK -> pred.test(probeBlock) && !pred.test(probeChest) && !pred.test(probeEntity);
@@ -528,9 +528,11 @@ public final class LegacyLootModifierIndex {
             if (KJS_TAG_MATCH.equals(clsName)) {
                 Object t = readField(pred, "tag");
                 if (t instanceof TagKey<?> tagKey && Registries.BLOCK.equals(tagKey.registry())) {
-                    for (Holder<Block> holder : BuiltInRegistries.BLOCK.getTagOrEmpty((TagKey<Block>) tagKey)) {
-                        outBlocks.add(holder.value());
-                    }
+                    BuiltInRegistries.BLOCK.get((TagKey<Block>) tagKey).ifPresent(holders -> {
+                        for (Holder<Block> holder : holders) {
+                            outBlocks.add(holder.value());
+                        }
+                    });
                     return true;
                 }
                 return false;
@@ -614,14 +616,14 @@ public final class LegacyLootModifierIndex {
         }
     }
 
-    private record FallbackTableMod(SlotMod slotMod, @Nullable Predicate<ResourceLocation>[] flatPredicates) {
+    private record FallbackTableMod(SlotMod slotMod, @Nullable Predicate<Identifier>[] flatPredicates) {
     }
 
     /**
      * 战利品表 ID 修改器倒排索引（在后台线程构建与查询）。
      */
     public static final class TableIndex {
-        private final HashMap<ResourceLocation, List<SlotMod>> byExactTable = new HashMap<>();
+        private final HashMap<Identifier, List<SlotMod>> byExactTable = new HashMap<>();
         private final HashMap<String, List<SlotMod>> byNamespace = new HashMap<>();
         @SuppressWarnings("unchecked")
         private final List<SlotMod>[] byLootType = new List[TYPE_BUCKET_COUNT];
@@ -660,9 +662,9 @@ public final class LegacyLootModifierIndex {
                 if (enableSoftIndex && LOOTJS_TABLE.equals(m.getClass().getName())) {
                     Object rawPreds = readField(m, "predicates");
                     if (rawPreds instanceof List<?> predList) {
-                        HashSet<ResourceLocation> exactTables = new HashSet<>();
+                        HashSet<Identifier> exactTables = new HashSet<>();
                         HashSet<String> namespaces = new HashSet<>();
-                        ArrayList<Predicate<ResourceLocation>> extras = new ArrayList<>();
+                        ArrayList<Predicate<Identifier>> extras = new ArrayList<>();
                         int[] flags = new int[2]; // [0]=战利品类型掩码，[1]=恒真标记
                         boolean decomposedOk = true;
                         for (int i = 0; i < predList.size(); ++i) {
@@ -680,7 +682,7 @@ public final class LegacyLootModifierIndex {
                             } else {
                                 if (!exactTables.isEmpty()) {
                                     ++exactCnt;
-                                    for (ResourceLocation rl : exactTables) {
+                                    for (Identifier rl : exactTables) {
                                         this.byExactTable.computeIfAbsent(rl, k -> new ArrayList<>(2)).add(sm);
                                     }
                                 }
@@ -701,7 +703,7 @@ public final class LegacyLootModifierIndex {
                                 if (!extras.isEmpty()) {
                                     ++fbCnt;
                                     @SuppressWarnings("unchecked")
-                                    Predicate<ResourceLocation>[] arr = extras.toArray(new Predicate[0]);
+                                    Predicate<Identifier>[] arr = extras.toArray(new Predicate[0]);
                                     this.fallbackMods.add(new FallbackTableMod(sm, arr));
                                 }
                             }
@@ -729,24 +731,24 @@ public final class LegacyLootModifierIndex {
         private static boolean decomposeTablePredicate(
                 Object predObj,
                 Map<Class<?>, Integer> typeLambdaMap,
-                Set<ResourceLocation> exactTables,
+                Set<Identifier> exactTables,
                 Set<String> namespaces,
                 int[] flags,
-                List<Predicate<ResourceLocation>> extras,
+                List<Predicate<Identifier>> extras,
                 int depth
         ) {
             if (!(predObj instanceof Predicate<?>)) {
                 return false;
             }
             if (depth > 16) {
-                extras.add((Predicate<ResourceLocation>) predObj);
+                extras.add((Predicate<Identifier>) predObj);
                 return true;
             }
             Class<?> cls = predObj.getClass();
             String clsName = cls.getName();
             if (LOOTJS_ID_BY_LOCATION.equals(clsName)) {
                 Object loc = readField(predObj, "location");
-                if (loc instanceof ResourceLocation rl) {
+                if (loc instanceof Identifier rl) {
                     exactTables.add(rl);
                     return true;
                 }
@@ -782,7 +784,7 @@ public final class LegacyLootModifierIndex {
                 // TYPE_NEVER 在逻辑或中恒为 false，直接忽略
                 return true;
             }
-            extras.add((Predicate<ResourceLocation>) predObj);
+            extras.add((Predicate<Identifier>) predObj);
             return true;
         }
 
@@ -800,9 +802,9 @@ public final class LegacyLootModifierIndex {
         }
 
         public void appendMatches(
-                ResourceLocation location,
+                Identifier location,
                 List<ILootModifier<?>> out,
-                BiPredicate<ILootModifier<?>, ResourceLocation> rawTester
+                BiPredicate<ILootModifier<?>, Identifier> rawTester
         ) {
             if (this.totalCount == 0) {
                 return;
@@ -847,7 +849,7 @@ public final class LegacyLootModifierIndex {
                     continue;
                 }
                 boolean hit = false;
-                Predicate<ResourceLocation>[] preds = fb.flatPredicates;
+                Predicate<Identifier>[] preds = fb.flatPredicates;
                 if (preds != null) {
                     try {
                         for (int j = 0; j < preds.length; ++j) {

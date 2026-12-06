@@ -7,7 +7,7 @@ import com.yanny.ali.plugin.common.EntityClasses;
 import com.yanny.ali.plugin.common.EntityLootTableResolver;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceKey;
-import net.minecraft.resources.ResourceLocation;
+import net.minecraft.resources.Identifier;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.Mob;
@@ -46,7 +46,7 @@ public abstract class MixinEntityLootTableResolver {
     private static final EntityClasses ALIOPT_ENTITY_CLASSES = new EntityClasses();
 
     @Unique
-    private static final Comparator<ResourceLocation> ALIOPT_RL_COMPARATOR = MixinEntityLootTableResolver::aliopt$compareResourceLocation;
+    private static final Comparator<Identifier> ALIOPT_RL_COMPARATOR = MixinEntityLootTableResolver::aliopt$compareIdentifier;
 
     @Shadow
     @Final
@@ -54,7 +54,7 @@ public abstract class MixinEntityLootTableResolver {
 
     @Shadow
     @Final
-    private Map<ResourceLocation, List<EntityType<?>>> typesByLootTable;
+    private Map<Identifier, List<EntityType<?>>> typesByLootTable;
 
     @Shadow
     @Final
@@ -65,24 +65,24 @@ public abstract class MixinEntityLootTableResolver {
     private ICommonUtils utils;
 
     @Shadow
-    public abstract List<EntityType<?>> resolve(ResourceLocation lootTable);
+    public abstract List<EntityType<?>> resolve(Identifier lootTable);
 
     @Shadow
     public abstract List<Entity> getEntities(EntityType<?> type);
 
     @Shadow
-    private void addMapping(ResourceLocation lootTable, EntityType<?> type, @Nullable EntityLootTableResolver.PageReason reason) {
+    private void addMapping(Identifier lootTable, EntityType<?> type, @Nullable EntityLootTableResolver.PageReason reason) {
         throw new AssertionError();
     }
 
     @Shadow
     @Nullable
-    private EntityLootTableResolver.PageReason reason(ResourceLocation lootTable, List<EntityType<?>> types) {
+    private EntityLootTableResolver.PageReason reason(Identifier lootTable, List<EntityType<?>> types) {
         throw new AssertionError();
     }
 
     @Inject(method = "scanNamespace", at = @At("HEAD"), cancellable = true)
-    private void aliopt$fastScanNamespace(ResourceLocation lootTable, CallbackInfoReturnable<List<EntityType<?>>> cir) {
+    private void aliopt$fastScanNamespace(Identifier lootTable, CallbackInfoReturnable<List<EntityType<?>>> cir) {
         if (!AlioptConfig.enableEntityScanOpt()) {
             return;
         }
@@ -94,7 +94,7 @@ public abstract class MixinEntityLootTableResolver {
                 if (type == EntityType.PLAYER) {
                     continue;
                 }
-                ResourceLocation typeKey = BuiltInRegistries.ENTITY_TYPE.getKey(type);
+                Identifier typeKey = BuiltInRegistries.ENTITY_TYPE.getKey(type);
                 if (!typeKey.getNamespace().equals(namespace)) {
                     continue;
                 }
@@ -108,9 +108,9 @@ public abstract class MixinEntityLootTableResolver {
                 for (int i = 0; i < created.size(); ++i) {
                     Entity entity = created.get(i);
                     if (entity instanceof Mob mob) {
-                        ResourceKey<LootTable> entityLootTable = mob.getLootTable();
-                        if (entityLootTable != null) {
-                            this.addMapping(entityLootTable.location(), type, null);
+                        var entityLootTable = mob.getLootTable();
+                        if (entityLootTable.isPresent()) {
+                            this.addMapping(entityLootTable.get().identifier(), type, null);
                         }
                     }
                 }
@@ -130,24 +130,24 @@ public abstract class MixinEntityLootTableResolver {
     }
 
     @Inject(method = "resolveAll", at = @At("HEAD"), cancellable = true)
-    private void aliopt$fastResolveAll(Collection<ResourceLocation> lootTables, CallbackInfoReturnable<List<EntityLootTableResolver.EntityPage>> cir) {
+    private void aliopt$fastResolveAll(Collection<Identifier> lootTables, CallbackInfoReturnable<List<EntityLootTableResolver.EntityPage>> cir) {
         if (!AlioptConfig.enableEntityScanOpt()) {
             return;
         }
-        ArrayList<ResourceLocation> sorted = new ArrayList<>(lootTables);
+        ArrayList<Identifier> sorted = new ArrayList<>(lootTables);
         sorted.sort((a, b) -> {
             boolean aEnt = a.getPath().startsWith(ALIOPT_ENTITY_PREFIX);
             boolean bEnt = b.getPath().startsWith(ALIOPT_ENTITY_PREFIX);
             if (aEnt != bEnt) {
                 return aEnt ? -1 : 1;
             }
-            return aliopt$compareResourceLocation(a, b);
+            return aliopt$compareIdentifier(a, b);
         });
 
-        HashMap<EntityType<?>, TreeSet<ResourceLocation>> tablesByType = new HashMap<>(256);
-        HashMap<ResourceLocation, List<EntityType<?>>> resolvedCache = new HashMap<>(Math.max(16, sorted.size()));
+        HashMap<EntityType<?>, TreeSet<Identifier>> tablesByType = new HashMap<>(256);
+        HashMap<Identifier, List<EntityType<?>>> resolvedCache = new HashMap<>(Math.max(16, sorted.size()));
         for (int i = 0; i < sorted.size(); ++i) {
-            ResourceLocation lootTable = sorted.get(i);
+            Identifier lootTable = sorted.get(i);
             List<EntityType<?>> types = this.resolve(lootTable);
             if (!types.isEmpty()) {
                 resolvedCache.put(lootTable, types);
@@ -157,11 +157,11 @@ public abstract class MixinEntityLootTableResolver {
 
         ArrayList<EntityLootTableResolver.EntityPage> result = new ArrayList<>(resolvedCache.size());
         for (EntityType<?> type : BuiltInRegistries.ENTITY_TYPE) {
-            TreeSet<ResourceLocation> tables = tablesByType.get(type);
+            TreeSet<Identifier> tables = tablesByType.get(type);
             if (tables == null) {
                 continue;
             }
-            for (ResourceLocation lootTable : tables) {
+            for (Identifier lootTable : tables) {
                 List<EntityType<?>> types = this.typesByLootTable.get(lootTable);
                 if (types == null) {
                     types = resolvedCache.get(lootTable);
@@ -176,10 +176,10 @@ public abstract class MixinEntityLootTableResolver {
     }
 
     /**
-     * 与 ResourceLocation.toString().compareTo(...) 逐字符完全等价的零分配比较。
+     * 与 Identifier.toString().compareTo(...) 逐字符完全等价的零分配比较。
      */
     @Unique
-    private static int aliopt$compareResourceLocation(ResourceLocation a, ResourceLocation b) {
+    private static int aliopt$compareIdentifier(Identifier a, Identifier b) {
         String nsA = a.getNamespace();
         String nsB = b.getNamespace();
         String pA = a.getPath();

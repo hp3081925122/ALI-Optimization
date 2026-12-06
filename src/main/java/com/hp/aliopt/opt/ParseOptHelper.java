@@ -14,7 +14,7 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.RegistryOps;
 import net.minecraft.resources.ResourceKey;
-import net.minecraft.resources.ResourceLocation;
+import net.minecraft.resources.Identifier;
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -51,9 +51,9 @@ public final class ParseOptHelper {
     private static final ThreadLocal<Map<TagKey<?>, Item[]>> TAG_ITEM_CACHE = new ThreadLocal<>();
 
     /** 服务端解析期缓存：ignoredPredicateConditions 列表对应的 HashSet */
-    private static volatile List<ResourceLocation> cachedIgnoredListRef;
+    private static volatile List<Identifier> cachedIgnoredListRef;
     private static volatile int cachedIgnoredListSize = -1;
-    private static volatile Set<ResourceLocation> cachedIgnoredSet = Collections.emptySet();
+    private static volatile Set<Identifier> cachedIgnoredSet = Collections.emptySet();
 
     /** 服务端解析期缓存：RegistryOps<JsonElement> */
     private static volatile HolderLookup.Provider cachedOpsProvider;
@@ -106,12 +106,13 @@ public final class ParseOptHelper {
         ENCHANT_SINGLE_MATCH_CACHE.clear();
         cachedReverseProvider = null;
         REVERSE_REGISTRY_CACHE.clear();
+        TooltipSectionOptHelper.clear();
     }
 
     /**
      * 获取 ignoredPredicateConditions 的 O(1) 哈希集合视图。
      */
-    public static Set<ResourceLocation> getIgnoredPredicateSet(List<ResourceLocation> list) {
+    public static Set<Identifier> getIgnoredPredicateSet(List<Identifier> list) {
         if (list.isEmpty()) {
             return Collections.emptySet();
         }
@@ -119,7 +120,7 @@ public final class ParseOptHelper {
         if (list == cachedIgnoredListRef && size == cachedIgnoredListSize) {
             return cachedIgnoredSet;
         }
-        HashSet<ResourceLocation> set = new HashSet<>(size * 2);
+        HashSet<Identifier> set = new HashSet<>(size * 2);
         set.addAll(list);
         cachedIgnoredSet = set;
         cachedIgnoredListRef = list;
@@ -146,11 +147,11 @@ public final class ParseOptHelper {
 
     @SuppressWarnings({"unchecked", "rawtypes"})
     private static boolean resolveTagHasAnyUncached(TagKey<? extends ItemLike> tag) {
-        Registry registry = BuiltInRegistries.REGISTRY.get(tag.registry().location());
+        Registry registry = BuiltInRegistries.REGISTRY.getValue(tag.registry().identifier());
         if (registry == null) {
             return false;
         }
-        Optional<HolderSet.Named<?>> opt = registry.getTag(tag);
+        Optional<HolderSet.Named<?>> opt = registry.get(tag);
         if (opt.isEmpty()) {
             return false;
         }
@@ -228,11 +229,11 @@ public final class ParseOptHelper {
 
     @SuppressWarnings({"unchecked", "rawtypes"})
     private static Item[] resolveTagItemsUncached(TagKey<? extends ItemLike> tag) {
-        Registry registry = BuiltInRegistries.REGISTRY.get(tag.registry().location());
+        Registry registry = BuiltInRegistries.REGISTRY.getValue(tag.registry().identifier());
         if (registry == null) {
             return new Item[0];
         }
-        Optional<HolderSet.Named<?>> opt = registry.getTag(tag);
+        Optional<HolderSet.Named<?>> opt = registry.get(tag);
         if (opt.isEmpty()) {
             return new Item[0];
         }
@@ -304,7 +305,7 @@ public final class ParseOptHelper {
         if (cachedEnchantProvider == provider && cachedAllEnchantments != null) {
             return cachedAllEnchantments;
         }
-        Optional<HolderLookup.RegistryLookup<Enchantment>> lookup = provider.lookup(Registries.ENCHANTMENT);
+        Optional<? extends HolderLookup.RegistryLookup<Enchantment>> lookup = provider.lookup(Registries.ENCHANTMENT);
         List<Holder.Reference<Enchantment>> all = lookup.map(l -> l.listElements().toList()).orElse(Collections.emptyList());
         if (cachedEnchantProvider != provider) {
             ENCHANT_SINGLE_MATCH_CACHE.clear();
@@ -387,7 +388,7 @@ public final class ParseOptHelper {
         }
         IdentityHashMap<Object, ResourceKey<?>> map = REVERSE_REGISTRY_CACHE.get(registryKey);
         if (map == null) {
-            Optional<HolderLookup.RegistryLookup<V>> opt = provider.lookup(registryKey);
+            Optional<? extends HolderLookup.RegistryLookup<V>> opt = provider.lookup(registryKey);
             if (opt.isEmpty()) {
                 return null;
             }

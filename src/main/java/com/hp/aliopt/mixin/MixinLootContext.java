@@ -2,7 +2,7 @@ package com.hp.aliopt.mixin;
 
 import com.hp.aliopt.mixin.accessor.LootContextAccessor;
 import com.hp.aliopt.opt.ProbeLootContextAccess;
-import net.minecraft.resources.ResourceLocation;
+import net.minecraft.resources.Identifier;
 import net.minecraft.world.level.storage.loot.LootContext;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -17,7 +17,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 @Mixin(LootContext.class)
 public abstract class MixinLootContext implements ProbeLootContextAccess {
     @Shadow(remap = false)
-    private ResourceLocation queriedLootTableId;
+    private Identifier queriedLootTableId;
 
     @Unique
     private boolean aliopt$probeTrackTableId;
@@ -43,12 +43,12 @@ public abstract class MixinLootContext implements ProbeLootContextAccess {
     }
 
     @Override
-    public void aliopt$forceSetQueriedLootTableId(ResourceLocation id) {
+    public void aliopt$forceSetQueriedLootTableId(Identifier id) {
         this.queriedLootTableId = id;
     }
 
     @Inject(method = "getQueriedLootTableId", at = @At("HEAD"), remap = false)
-    private void aliopt$onGetQueriedLootTableId(CallbackInfoReturnable<ResourceLocation> cir) {
+    private void aliopt$onGetQueriedLootTableId(CallbackInfoReturnable<Identifier> cir) {
         if (this.aliopt$probeTrackTableId) {
             this.aliopt$accessedTableId = true;
         }

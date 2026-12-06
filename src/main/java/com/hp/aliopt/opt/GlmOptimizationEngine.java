@@ -4,6 +4,7 @@ import com.hp.aliopt.Aliopt;
 import com.hp.aliopt.config.AlioptConfig;
 import com.hp.aliopt.mixin.accessor.AliServerRegistryAccessor;
 import com.hp.aliopt.mixin.accessor.CompositeConditionAccessor;
+import com.hp.aliopt.mixin.accessor.ContextMapAccessor;
 import com.hp.aliopt.mixin.accessor.LootContextAccessor;
 import com.hp.aliopt.mixin.accessor.LootTableIdConditionAccessor;
 import com.yanny.aci.CommonLogUtils;
@@ -31,18 +32,18 @@ import com.yanny.ali.plugin.server.TooltipUtils;
 import net.minecraft.world.item.ItemStack;
 import java.util.Optional;
 import java.util.function.Predicate;
-import net.minecraft.advancements.critereon.EntityPredicate;
+import net.minecraft.advancements.criterion.EntityPredicate;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderGetter;
-import net.minecraft.resources.ResourceLocation;
+import net.minecraft.resources.Identifier;
 import net.minecraft.util.RandomSource;
+import net.minecraft.util.context.ContextKey;
+import net.minecraft.util.context.ContextKeySet;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.levelgen.PositionalRandomFactory;
 import net.minecraft.world.level.storage.loot.LootContext;
 import net.minecraft.world.level.storage.loot.LootParams;
-import net.minecraft.world.level.storage.loot.parameters.LootContextParam;
-import net.minecraft.world.level.storage.loot.parameters.LootContextParamSet;
 import net.minecraft.world.level.storage.loot.parameters.LootContextParamSets;
 import net.minecraft.world.level.storage.loot.parameters.LootContextParams;
 import net.minecraft.world.level.storage.loot.predicates.AllOfCondition;
@@ -76,8 +77,8 @@ import java.util.Set;
  * 4. 复用每 ParamSet 单例 LootContext，消除热点探测期的百万级对象分配。
  */
 public final class GlmOptimizationEngine {
-    private static final ResourceLocation PROBE_SENTINEL_TABLE =
-            ResourceLocation.fromNamespaceAndPath("aliopt", "__probe_sentinel__");
+    private static final Identifier PROBE_SENTINEL_TABLE =
+            Identifier.fromNamespaceAndPath("aliopt", "__probe_sentinel__");
 
     /** 无堆栈开销的哨兵异常，语义与 ALI 原版 LootContextProbe.Trap 完全一致 */
     private static final Trap TRAP = new Trap();
@@ -240,14 +241,14 @@ public final class GlmOptimizationEngine {
      * LootTableIdCondition 的 O(1) 页面解析器，返回值与原版 LootContextProbe 语义完全等价。
      */
     public static Verdict resolveLootTableId(IServerUtils ignoredUtils, LootTableIdCondition condition, LootPage page) {
-        ResourceLocation target = ((LootTableIdConditionAccessor) (Object) condition).aliopt$getTargetLootTableId();
+        Identifier target = ((LootTableIdConditionAccessor) (Object) condition).aliopt$getTargetLootTableId();
         return target.equals(page.tableId()) ? Verdict.yes(true) : Verdict.NO;
     }
 
     /**
      * 创建并绑定当前线程的快速探测器。
      */
-    public static FastPageProbe bindProbe(AliServerRegistry serverRegistry, HolderGetter.Provider lootData, Collection<LootContextParamSet> paramSets) {
+    public static FastPageProbe bindProbe(AliServerRegistry serverRegistry, HolderGetter.Provider lootData, Collection<ContextKeySet> paramSets) {
         List<ILootContextPreparer> preparers = ((AliServerRegistryAccessor) (Object) serverRegistry).aliopt$getLootContextPreparers();
         // 仅当只存在 NeoForge 默认的 queriedLootTableId 准备器（或无准备器）时启用 ParamSet 纯条件缓存
         boolean standardPreparersOnly = preparers.size() <= 1;
@@ -281,7 +282,7 @@ public final class GlmOptimizationEngine {
     public static GlmIndex buildIndex(
             AliServerRegistry serverRegistry,
             List<IPageLootModifier> modifiers,
-            Set<LootContextParamSet> allParamSets,
+            Set<ContextKeySet> allParamSets,
             FastPageProbe fastProbe,
             boolean requireYes
     ) {
@@ -353,10 +354,10 @@ public final class GlmOptimizationEngine {
                 continue;
             }
 
-            Set<ResourceLocation> allowedTables = null;
+            Set<Identifier> allowedTables = null;
             Set<Block> allowedBlocks = null;
             Set<EntityType<?>> allowedEntities = null;
-            Set<LootContextParamSet> allowedParamSets = null;
+            Set<ContextKeySet> allowedParamSets = null;
 
             for (DomainConstraint c : constraints) {
                 if (c.allowedTables != null) {
@@ -390,7 +391,7 @@ public final class GlmOptimizationEngine {
 
             // 优先级 1：按精确战利品表 ID 索引（最高选择性，几乎均为 O(1)）
             if (allowedTables != null) {
-                for (ResourceLocation id : allowedTables) {
+                for (Identifier id : allowedTables) {
                     index.byTableId.computeIfAbsent(id, k -> new ArrayList<>(2)).add(entry);
                 }
                 ++exactTableCount;
@@ -404,8 +405,8 @@ public final class GlmOptimizationEngine {
                 }
                 // 仅当在非方块页（如 ALL_PARAMS 玩法表）上仍有可能通过时才放入非方块兜底桶
                 if (!requireYes || anyCanYesOutsideBlock) {
-                    Set<LootContextParamSet> targetParamSets = allowedParamSets != null ? allowedParamSets : allParamSets;
-                    for (LootContextParamSet ps : targetParamSets) {
+                    Set<ContextKeySet> targetParamSets = allowedParamSets != null ? allowedParamSets : allParamSets;
+                    for (ContextKeySet ps : targetParamSets) {
                         if (getParamState(ps, LootContextParams.BLOCK_STATE) != ParamState.DISALLOWED) {
                             index.nonBlockByParamSet.computeIfAbsent(ps, k -> new ArrayList<>()).add(entry);
                         }
@@ -422,8 +423,8 @@ public final class GlmOptimizationEngine {
                 }
                 // 仅当在非实体页上仍有可能通过时才放入非实体兜底桶
                 if (!requireYes || anyCanYesOutsideEntity) {
-                    Set<LootContextParamSet> targetParamSets = allowedParamSets != null ? allowedParamSets : allParamSets;
-                    for (LootContextParamSet ps : targetParamSets) {
+                    Set<ContextKeySet> targetParamSets = allowedParamSets != null ? allowedParamSets : allParamSets;
+                    for (ContextKeySet ps : targetParamSets) {
                         if (getParamState(ps, LootContextParams.THIS_ENTITY) != ParamState.DISALLOWED) {
                             index.nonEntityByParamSet.computeIfAbsent(ps, k -> new ArrayList<>()).add(entry);
                         }
@@ -434,8 +435,8 @@ public final class GlmOptimizationEngine {
             }
 
             // 优先级 4：按兼容的 ParamSet 分桶
-            Set<LootContextParamSet> targetParamSets = allowedParamSets != null ? allowedParamSets : allParamSets;
-            for (LootContextParamSet ps : targetParamSets) {
+            Set<ContextKeySet> targetParamSets = allowedParamSets != null ? allowedParamSets : allParamSets;
+            for (ContextKeySet ps : targetParamSets) {
                 index.byParamSet.computeIfAbsent(ps, k -> new ArrayList<>()).add(entry);
             }
             if (paramSetCondClassCounts != null) {
@@ -508,19 +509,19 @@ public final class GlmOptimizationEngine {
 
     private static DomainConstraint analyzeTerm(
             Object term,
-            Set<LootContextParamSet> allParamSets,
+            Set<ContextKeySet> allParamSets,
             ManagedRegistry<Class<?>, IPageResolver<Object>> pageResolvers,
             FastPageProbe fastProbe
     ) {
         if (term instanceof LootTableIdCondition cond) {
-            ResourceLocation target = ((LootTableIdConditionAccessor) (Object) cond).aliopt$getTargetLootTableId();
+            Identifier target = ((LootTableIdConditionAccessor) (Object) cond).aliopt$getTargetLootTableId();
             return DomainConstraint.exactTable(target);
         }
 
         if (term instanceof LootItemBlockStatePropertyCondition cond) {
             Block block = cond.block().value();
-            Set<LootContextParamSet> compatible = new HashSet<>();
-            for (LootContextParamSet ps : allParamSets) {
+            Set<ContextKeySet> compatible = new HashSet<>();
+            for (ContextKeySet ps : allParamSets) {
                 if (ps == LootContextParamSets.BLOCK || getParamState(ps, LootContextParams.BLOCK_STATE) != ParamState.DISALLOWED) {
                     compatible.add(ps);
                 }
@@ -535,9 +536,9 @@ public final class GlmOptimizationEngine {
             if (cond.predicate().isEmpty()) {
                 return DomainConstraint.UNRESTRICTED_CAN_YES;
             }
-            LootContextParam<?> targetParam = cond.entityTarget().getParam();
-            Set<LootContextParamSet> compatible = new HashSet<>();
-            for (LootContextParamSet ps : allParamSets) {
+            ContextKey<?> targetParam = cond.entityTarget().contextParam();
+            Set<ContextKeySet> compatible = new HashSet<>();
+            for (ContextKeySet ps : allParamSets) {
                 if (getParamState(ps, targetParam) != ParamState.DISALLOWED) {
                     compatible.add(ps);
                 }
@@ -561,8 +562,8 @@ public final class GlmOptimizationEngine {
         }
 
         if (term instanceof DamageSourceCondition) {
-            Set<LootContextParamSet> compatible = new HashSet<>();
-            for (LootContextParamSet ps : allParamSets) {
+            Set<ContextKeySet> compatible = new HashSet<>();
+            for (ContextKeySet ps : allParamSets) {
                 if (getParamState(ps, LootContextParams.DAMAGE_SOURCE) != ParamState.DISALLOWED) {
                     compatible.add(ps);
                 }
@@ -575,10 +576,10 @@ public final class GlmOptimizationEngine {
             if (children.isEmpty()) {
                 return DomainConstraint.UNRESTRICTED_CAN_YES;
             }
-            Set<ResourceLocation> tables = null;
+            Set<Identifier> tables = null;
             Set<Block> blocks = null;
             Set<EntityType<?>> entities = null;
-            Set<LootContextParamSet> paramSets = null;
+            Set<ContextKeySet> paramSets = null;
             boolean allCanYes = true;
             boolean anyYesOnlyBlock = false;
             boolean anyYesOnlyEntity = false;
@@ -617,13 +618,13 @@ public final class GlmOptimizationEngine {
             if (children.isEmpty()) {
                 return DomainConstraint.IMPOSSIBLE;
             }
-            Set<ResourceLocation> tables = new HashSet<>();
+            Set<Identifier> tables = new HashSet<>();
             boolean allHaveTables = true;
             Set<Block> blocks = new HashSet<>();
             boolean allHaveBlocks = true;
             Set<EntityType<?>> entities = new HashSet<>();
             boolean allHaveEntities = true;
-            Set<LootContextParamSet> paramSets = new HashSet<>();
+            Set<ContextKeySet> paramSets = new HashSet<>();
             boolean allHaveParamSets = true;
             boolean anyCanYes = false;
             boolean allYesOnlyBlock = true;
@@ -685,9 +686,9 @@ public final class GlmOptimizationEngine {
                     && !(inner instanceof AnyOfCondition)
                     && !(inner instanceof InvertedLootItemCondition)
                     && pageResolvers.get(inner.getClass()).isEmpty()) {
-                Set<LootContextParamSet> compatible = new HashSet<>();
+                Set<ContextKeySet> compatible = new HashSet<>();
                 boolean canYes = false;
-                for (LootContextParamSet ps : allParamSets) {
+                for (ContextKeySet ps : allParamSets) {
                     ProbeClassification cls = fastProbe.classify(inner, ps);
                     if (cls.tableIdDependent) {
                         return DomainConstraint.UNRESTRICTED_CAN_YES;
@@ -717,9 +718,9 @@ public final class GlmOptimizationEngine {
             if (!fastProbe.standardPreparersOnly) {
                 return DomainConstraint.UNRESTRICTED_CAN_YES;
             }
-            Set<LootContextParamSet> compatible = new HashSet<>();
+            Set<ContextKeySet> compatible = new HashSet<>();
             boolean canYes = false;
-            for (LootContextParamSet ps : allParamSets) {
+            for (ContextKeySet ps : allParamSets) {
                 ProbeClassification cls = fastProbe.classify(cond, ps);
                 if (cls.tableIdDependent) {
                     compatible.add(ps);
@@ -764,17 +765,18 @@ public final class GlmOptimizationEngine {
                 || predicate.passenger().isPresent()
                 || predicate.targetedEntity().isPresent()
                 || predicate.team().isPresent()
-                || predicate.slots().isPresent();
+                || predicate.slots().isPresent()
+                || !predicate.components().isEmpty();
     }
 
-    private static ParamState getParamState(LootContextParamSet paramSet, LootContextParam<?> param) {
+    private static ParamState getParamState(ContextKeySet paramSet, ContextKey<?> param) {
         if (paramSet == LootContextParamSets.ALL_PARAMS) {
             return ParamState.GENERIC;
         }
-        if (!paramSet.isAllowed(param)) {
+        if (!paramSet.allowed().contains(param)) {
             return ParamState.DISALLOWED;
         }
-        return paramSet.getRequired().contains(param) ? ParamState.REQUIRED : ParamState.OPTIONAL;
+        return paramSet.required().contains(param) ? ParamState.REQUIRED : ParamState.OPTIONAL;
     }
 
     private static <T> Set<T> intersect(@Nullable Set<T> current, Set<T> next) {
@@ -797,10 +799,10 @@ public final class GlmOptimizationEngine {
 
     private record DomainConstraint(
             boolean impossible,
-            @Nullable Set<ResourceLocation> allowedTables,
+            @Nullable Set<Identifier> allowedTables,
             @Nullable Set<Block> allowedBlocks,
             @Nullable Set<EntityType<?>> allowedEntities,
-            @Nullable Set<LootContextParamSet> allowedParamSets,
+            @Nullable Set<ContextKeySet> allowedParamSets,
             boolean canEverReturnYes,
             boolean yesOnlyOnBlockPages,
             boolean yesOnlyOnEntityPages
@@ -812,23 +814,23 @@ public final class GlmOptimizationEngine {
         private static final DomainConstraint UNRESTRICTED_NEVER_YES =
                 new DomainConstraint(false, null, null, null, null, false, false, false);
 
-        private static DomainConstraint exactTable(ResourceLocation tableId) {
+        private static DomainConstraint exactTable(Identifier tableId) {
             return new DomainConstraint(false, Set.of(tableId), null, null, null, true, false, false);
         }
 
-        private static DomainConstraint forBlock(Block block, Set<LootContextParamSet> compatible) {
+        private static DomainConstraint forBlock(Block block, Set<ContextKeySet> compatible) {
             return new DomainConstraint(false, null, Set.of(block), null, compatible, true, true, false);
         }
 
-        private static DomainConstraint forEntities(Set<EntityType<?>> entities, Set<LootContextParamSet> compatible) {
+        private static DomainConstraint forEntities(Set<EntityType<?>> entities, Set<ContextKeySet> compatible) {
             return new DomainConstraint(false, null, null, entities, compatible, !entities.isEmpty(), false, true);
         }
 
-        private static DomainConstraint forParamSets(Set<LootContextParamSet> compatible, boolean canYes) {
+        private static DomainConstraint forParamSets(Set<ContextKeySet> compatible, boolean canYes) {
             return new DomainConstraint(false, null, null, null, compatible, canYes, false, false);
         }
 
-        private static DomainConstraint forParamSets(Set<LootContextParamSet> compatible, boolean canYes, boolean yesOnlyEntity) {
+        private static DomainConstraint forParamSets(Set<ContextKeySet> compatible, boolean canYes, boolean yesOnlyEntity) {
             return new DomainConstraint(false, null, null, null, compatible, canYes, false, canYes && yesOnlyEntity);
         }
     }
@@ -837,12 +839,12 @@ public final class GlmOptimizationEngine {
      * GLM 倒排索引：按表 ID、方块、实体与 ParamSet 快速召回候选修改器并保持原始注册顺序。
      */
     public static final class GlmIndex {
-        final Map<ResourceLocation, List<IndexedModifier>> byTableId = new HashMap<>();
+        final Map<Identifier, List<IndexedModifier>> byTableId = new HashMap<>();
         final Map<Block, List<IndexedModifier>> byBlock = new IdentityHashMap<>();
         final Map<EntityType<?>, List<IndexedModifier>> byEntityType = new IdentityHashMap<>();
-        final Map<LootContextParamSet, List<IndexedModifier>> nonBlockByParamSet = new IdentityHashMap<>();
-        final Map<LootContextParamSet, List<IndexedModifier>> nonEntityByParamSet = new IdentityHashMap<>();
-        final Map<LootContextParamSet, List<IndexedModifier>> byParamSet = new IdentityHashMap<>();
+        final Map<ContextKeySet, List<IndexedModifier>> nonBlockByParamSet = new IdentityHashMap<>();
+        final Map<ContextKeySet, List<IndexedModifier>> nonEntityByParamSet = new IdentityHashMap<>();
+        final Map<ContextKeySet, List<IndexedModifier>> byParamSet = new IdentityHashMap<>();
         final List<IndexedModifier> unindexed = new ArrayList<>();
 
         private final int[] seenStamp;
@@ -913,21 +915,21 @@ public final class GlmOptimizationEngine {
     public static final class FastPageProbe {
         final boolean standardPreparersOnly;
         private final HolderGetter.Provider lootData;
-        private final Map<LootContextParamSet, LootContext> reusableContexts = new IdentityHashMap<>();
-        private final Map<LootItemCondition, Map<LootContextParamSet, ProbeClassification>> classificationCache = new IdentityHashMap<>();
+        private final Map<ContextKeySet, LootContext> reusableContexts = new IdentityHashMap<>();
+        private final Map<LootItemCondition, Map<ContextKeySet, ProbeClassification>> classificationCache = new IdentityHashMap<>();
 
-        private FastPageProbe(HolderGetter.Provider lootData, boolean standardPreparersOnly, Collection<LootContextParamSet> paramSets) {
+        private FastPageProbe(HolderGetter.Provider lootData, boolean standardPreparersOnly, Collection<ContextKeySet> paramSets) {
             this.lootData = lootData;
             this.standardPreparersOnly = standardPreparersOnly;
-            for (LootContextParamSet ps : paramSets) {
+            for (ContextKeySet ps : paramSets) {
                 getOrCreateContext(ps);
             }
         }
 
-        private LootContext getOrCreateContext(LootContextParamSet paramSet) {
+        private LootContext getOrCreateContext(ContextKeySet paramSet) {
             return this.reusableContexts.computeIfAbsent(paramSet, ps ->
                     LootContextAccessor.aliopt$create(
-                            new LootParams(null, new ParamSetMap(ps), Map.of(), 0.0f),
+                            new LootParams(null, ContextMapAccessor.aliopt$create(new ParamSetMap(ps)), Map.of(), 0.0f),
                             TrapRandom.INSTANCE,
                             this.lootData
                     )
@@ -937,8 +939,8 @@ public final class GlmOptimizationEngine {
         /**
          * 检测指定条件在指定 ParamSet 下是否为纯 ParamSet 条件，并缓存结果。
          */
-        ProbeClassification classify(LootItemCondition condition, LootContextParamSet paramSet) {
-            Map<LootContextParamSet, ProbeClassification> perParamSet =
+        ProbeClassification classify(LootItemCondition condition, ContextKeySet paramSet) {
+            Map<ContextKeySet, ProbeClassification> perParamSet =
                     this.classificationCache.computeIfAbsent(condition, k -> new IdentityHashMap<>());
             ProbeClassification cached = perParamSet.get(paramSet);
             if (cached != null) {
@@ -969,7 +971,7 @@ public final class GlmOptimizationEngine {
          * 快速探测条件对指定页面的结果：纯条件直接 O(1) 命中缓存，表 ID 依赖条件复用 LootContext 零分配执行。
          */
         public Verdict probe(LootItemCondition condition, LootPage page) {
-            LootContextParamSet ps = page.paramSet();
+            ContextKeySet ps = page.paramSet();
             ProbeClassification cls = classify(condition, ps);
             if (!cls.tableIdDependent) {
                 return cls.pureVerdict;
@@ -987,18 +989,18 @@ public final class GlmOptimizationEngine {
     }
 
     /**
-     * 仅基于 LootContextParamSet 的只读探测参数表，与 ALI 原版 LootContextProbe.ParamMap 语义完全一致。
+     * 仅基于 ContextKeySet 的只读探测参数表，与 ALI 原版 LootContextProbe.ParamMap 语义完全一致。
      */
-    private static final class ParamSetMap extends AbstractMap<LootContextParam<?>, Object> {
-        private final LootContextParamSet paramSet;
+    private static final class ParamSetMap extends AbstractMap<ContextKey<?>, Object> {
+        private final ContextKeySet paramSet;
 
-        private ParamSetMap(LootContextParamSet paramSet) {
+        private ParamSetMap(ContextKeySet paramSet) {
             this.paramSet = paramSet;
         }
 
         @Override
         public boolean containsKey(Object key) {
-            return switch (getParamState(this.paramSet, (LootContextParam<?>) key)) {
+            return switch (getParamState(this.paramSet, (ContextKey<?>) key)) {
                 case DISALLOWED -> false;
                 case REQUIRED -> true;
                 case OPTIONAL, GENERIC -> throw TRAP;
@@ -1007,7 +1009,7 @@ public final class GlmOptimizationEngine {
 
         @Override
         public Object get(Object key) {
-            if (getParamState(this.paramSet, (LootContextParam<?>) key) == ParamState.DISALLOWED) {
+            if (getParamState(this.paramSet, (ContextKey<?>) key) == ParamState.DISALLOWED) {
                 return null;
             }
             throw TRAP;
@@ -1015,7 +1017,7 @@ public final class GlmOptimizationEngine {
 
         @Override
         @NotNull
-        public Set<Map.Entry<LootContextParam<?>, Object>> entrySet() {
+        public Set<Map.Entry<ContextKey<?>, Object>> entrySet() {
             throw TRAP;
         }
     }

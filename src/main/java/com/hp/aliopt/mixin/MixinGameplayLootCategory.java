@@ -2,7 +2,7 @@ package com.hp.aliopt.mixin;
 
 import com.hp.aliopt.config.AlioptConfig;
 import com.yanny.ali.configuration.GameplayLootCategory;
-import net.minecraft.resources.ResourceLocation;
+import net.minecraft.resources.Identifier;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -14,7 +14,7 @@ import java.util.List;
 import java.util.regex.Pattern;
 
 /**
- * 优化 GameplayLootCategory.validate：仅拼接一次 ResourceLocation.toString()，避免循环内重复创建 String 与 Stream。
+ * 优化 GameplayLootCategory.validate：仅拼接一次 Identifier.toString()，避免循环内重复创建 String 与 Stream。
  */
 @Mixin(value = GameplayLootCategory.class, remap = false)
 public abstract class MixinGameplayLootCategory {
@@ -22,8 +22,8 @@ public abstract class MixinGameplayLootCategory {
     @Final
     private List<Pattern> patterns;
 
-    @Inject(method = "validate(Lnet/minecraft/resources/ResourceLocation;)Z", at = @At("HEAD"), cancellable = true)
-    private void aliopt$fastValidate(ResourceLocation path, CallbackInfoReturnable<Boolean> cir) {
+    @Inject(method = "validate(Lnet/minecraft/resources/Identifier;)Z", at = @At("HEAD"), cancellable = true)
+    private void aliopt$fastValidate(Identifier path, CallbackInfoReturnable<Boolean> cir) {
         if (!AlioptConfig.enablePageCollectionOpt()) {
             return;
         }

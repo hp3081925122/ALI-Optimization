@@ -4,7 +4,7 @@ import com.yanny.aci.manager.ManagedRegistry;
 import com.yanny.ali.manager.AliServerRegistry;
 import com.yanny.ali.plugin.glm.ILootContextPreparer;
 import com.yanny.ali.plugin.glm.IPageResolver;
-import net.minecraft.resources.ResourceLocation;
+import net.minecraft.resources.Identifier;
 import net.minecraft.world.level.storage.loot.LootTable;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.gen.Accessor;
@@ -24,5 +24,5 @@ public interface AliServerRegistryAccessor {
     List<ILootContextPreparer> aliopt$getLootContextPreparers();
 
     @Accessor("lootTableMap")
-    Map<ResourceLocation, LootTable> aliopt$getLootTableMap();
+    Map<Identifier, LootTable> aliopt$getLootTableMap();
 }

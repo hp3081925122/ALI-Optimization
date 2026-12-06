@@ -11,7 +11,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Redirect;
 
 /**
- * 复用 MissingTooltipUtils 中反复创建的 RegistryOps<JsonElement>，减少模组自定义战利品函数/条件自动探测时的重复分配。
+ * 复用 MissingTooltipUtils 中反复创建的 RegistryOps<JsonElement>，减少模组自定义战利品函数/条件/消耗效果/槽位来源自动探测时的重复分配。
  */
 @Mixin(value = MissingTooltipUtils.class, remap = false)
 public abstract class MixinMissingTooltipUtils {
@@ -22,7 +22,9 @@ public abstract class MixinMissingTooltipUtils {
                     "getMissingConditionTooltip",
                     "getMissingIngredientTooltip",
                     "getMissingEntitySubPredicateTooltip",
-                    "getMissingDataComponentTypeTooltip"
+                    "getMissingDataComponentTypeTooltip",
+                    "getMissingConsumableEffectTooltip",
+                    "getMissingSlotSourceTooltip"
             },
             at = @At(
                     value = "INVOKE",

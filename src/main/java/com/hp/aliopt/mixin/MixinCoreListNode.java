@@ -8,7 +8,7 @@ import com.yanny.aci.api.ICoreDataNode;
 import com.yanny.aci.api.ICoreServerUtils;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.RegistryFriendlyByteBuf;
-import net.minecraft.resources.ResourceLocation;
+import net.minecraft.resources.Identifier;
 import org.jetbrains.annotations.Nullable;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -38,25 +38,25 @@ public abstract class MixinCoreListNode<TServerUtils extends ICoreServerUtils<?>
 
     @Redirect(
             method = "encode",
-            at = @At(value = "INVOKE", target = "Lnet/minecraft/network/RegistryFriendlyByteBuf;writeResourceLocation(Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/network/FriendlyByteBuf;", remap = true)
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/network/RegistryFriendlyByteBuf;writeIdentifier(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/network/FriendlyByteBuf;", remap = true)
     )
-    private FriendlyByteBuf aliopt$fastWriteChildId(RegistryFriendlyByteBuf buf, ResourceLocation location) {
+    private FriendlyByteBuf aliopt$fastWriteChildId(RegistryFriendlyByteBuf buf, Identifier location) {
         if (AlioptConfig.enableEncodeDecodeOpt()) {
-            WireCodecOptHelper.writeResourceLocation(buf, location);
+            WireCodecOptHelper.writeIdentifier(buf, location);
             return buf;
         }
-        return buf.writeResourceLocation(location);
+        return buf.writeIdentifier(location);
     }
 
     @Redirect(
             method = "<init>(Lcom/yanny/aci/api/ICoreClientUtils;Lnet/minecraft/network/RegistryFriendlyByteBuf;)V",
-            at = @At(value = "INVOKE", target = "Lnet/minecraft/network/RegistryFriendlyByteBuf;readResourceLocation()Lnet/minecraft/resources/ResourceLocation;", remap = true)
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/network/RegistryFriendlyByteBuf;readIdentifier()Lnet/minecraft/resources/Identifier;", remap = true)
     )
-    private ResourceLocation aliopt$fastReadChildId(RegistryFriendlyByteBuf buf) {
+    private Identifier aliopt$fastReadChildId(RegistryFriendlyByteBuf buf) {
         if (AlioptConfig.enableEncodeDecodeOpt()) {
-            return WireCodecOptHelper.readResourceLocation(buf);
+            return WireCodecOptHelper.readIdentifier(buf);
         }
-        return buf.readResourceLocation();
+        return buf.readIdentifier();
     }
 
     @Inject(method = "prune", at = @At("HEAD"), cancellable = true)

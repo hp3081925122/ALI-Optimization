@@ -8,7 +8,7 @@ import com.yanny.aci.api.NumberText;
 import com.yanny.aci.tooltip.TooltipNode;
 import com.yanny.ali.plugin.server.LootCount;
 import net.minecraft.network.FriendlyByteBuf;
-import net.minecraft.resources.ResourceLocation;
+import net.minecraft.resources.Identifier;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -62,7 +62,7 @@ public final class NumberExprOptHelper {
     }
 
     @NotNull
-    public static NumberExpr fn(ResourceLocation id, NumberExpr... args) {
+    public static NumberExpr fn(Identifier id, NumberExpr... args) {
         if (!AlioptConfig.enableNumberExprOpt()) {
             return fnVanilla(id, List.of(args));
         }
@@ -124,7 +124,7 @@ public final class NumberExprOptHelper {
     }
 
     @NotNull
-    public static NumberExpr fn(ResourceLocation id, List<NumberExpr> args) {
+    public static NumberExpr fn(Identifier id, List<NumberExpr> args) {
         if (!AlioptConfig.enableNumberExprOpt()) {
             return fnVanilla(id, args);
         }
@@ -132,7 +132,7 @@ public final class NumberExprOptHelper {
     }
 
     @NotNull
-    private static NumberExpr fnFast(ResourceLocation id, List<NumberExpr> args) {
+    private static NumberExpr fnFast(Identifier id, List<NumberExpr> args) {
         NumberFunction function = NumberFunctions.get(id);
         if (function == null) {
             return new NumberExpr.Fn(id, args);
@@ -186,7 +186,7 @@ public final class NumberExprOptHelper {
     }
 
     @NotNull
-    private static NumberExpr fnVanilla(ResourceLocation id, List<NumberExpr> args) {
+    private static NumberExpr fnVanilla(Identifier id, List<NumberExpr> args) {
         NumberFunction function = NumberFunctions.get(id);
         if (function == null) {
             return new NumberExpr.Fn(id, args);
@@ -212,7 +212,7 @@ public final class NumberExprOptHelper {
     }
 
     @Nullable
-    private static NumberExpr tryFoldBinaryConst(ResourceLocation id, double a, double b) {
+    private static NumberExpr tryFoldBinaryConst(Identifier id, double a, double b) {
         if (id.equals(NumberFunctions.ADD)) {
             return constant(a + b);
         }
@@ -235,7 +235,7 @@ public final class NumberExprOptHelper {
     }
 
     @Nullable
-    private static NumberExpr tryFoldUnaryConst(ResourceLocation id, double a) {
+    private static NumberExpr tryFoldUnaryConst(Identifier id, double a) {
         if (id.equals(NumberFunctions.ADD) || id.equals(NumberFunctions.MUL)
                 || id.equals(NumberFunctions.MIN) || id.equals(NumberFunctions.MAX)) {
             return constant(a);
@@ -262,7 +262,7 @@ public final class NumberExprOptHelper {
     }
 
     @Nullable
-    private static NumberExpr tryFoldMultiConst(ResourceLocation id, List<NumberExpr> args) {
+    private static NumberExpr tryFoldMultiConst(Identifier id, List<NumberExpr> args) {
         int size = args.size();
         if (id.equals(NumberFunctions.ADD)) {
             double sum = 0.0;
@@ -1002,9 +1002,9 @@ public final class NumberExprOptHelper {
         } else if (self instanceof NumberExpr.Var v) {
             buf.writeByte(2);
             if (fastCodec) {
-                WireCodecOptHelper.writeResourceLocation(buf, v.type());
+                WireCodecOptHelper.writeIdentifier(buf, v.type());
             } else {
-                buf.writeResourceLocation(v.type());
+                buf.writeIdentifier(v.type());
             }
             NumberText.encodeList(buf, v.args());
             buf.writeDouble(v.min());
@@ -1022,9 +1022,9 @@ public final class NumberExprOptHelper {
         } else if (self instanceof NumberExpr.Fn f) {
             buf.writeByte(4);
             if (fastCodec) {
-                WireCodecOptHelper.writeResourceLocation(buf, f.id());
+                WireCodecOptHelper.writeIdentifier(buf, f.id());
             } else {
-                buf.writeResourceLocation(f.id());
+                buf.writeIdentifier(f.id());
             }
             encodeList(buf, f.args());
         } else if (self instanceof NumberExpr.Cond c) {
@@ -1075,7 +1075,7 @@ public final class NumberExprOptHelper {
                     buf.readBoolean()
             );
             case 2 -> new NumberExpr.Var(
-                    fastCodec ? WireCodecOptHelper.readResourceLocation(buf) : buf.readResourceLocation(),
+                    fastCodec ? WireCodecOptHelper.readIdentifier(buf) : buf.readIdentifier(),
                     NumberText.decodeList(buf),
                     buf.readDouble(),
                     buf.readDouble()
@@ -1086,7 +1086,7 @@ public final class NumberExprOptHelper {
                     buf.readBoolean() ? decode(buf) : null
             );
             case 4 -> new NumberExpr.Fn(
-                    fastCodec ? WireCodecOptHelper.readResourceLocation(buf) : buf.readResourceLocation(),
+                    fastCodec ? WireCodecOptHelper.readIdentifier(buf) : buf.readIdentifier(),
                     decodeList(buf, fastCodec)
             );
             case 5 -> {

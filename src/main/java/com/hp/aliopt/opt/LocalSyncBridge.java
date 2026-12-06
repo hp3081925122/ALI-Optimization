@@ -21,7 +21,7 @@ public final class LocalSyncBridge {
      * @return 成功直传返回 true；若当前为专用服务端或客户端未就绪则返回 false（回退标准发包）。
      */
     public static boolean tryDeliverToLocalClient(byte[] taggedLocalRaw) {
-        if (FMLEnvironment.dist != Dist.CLIENT || taggedLocalRaw == null) {
+        if (FMLEnvironment.getDist() != Dist.CLIENT || taggedLocalRaw == null) {
             return false;
         }
         return ClientDelivery.deliver(taggedLocalRaw);

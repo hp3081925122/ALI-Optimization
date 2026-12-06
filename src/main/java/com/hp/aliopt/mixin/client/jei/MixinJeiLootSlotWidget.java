@@ -1,18 +1,18 @@
 package com.hp.aliopt.mixin.client.jei;
 
 import com.hp.aliopt.config.AlioptConfig;
-import com.mojang.blaze3d.vertex.PoseStack;
 import com.yanny.aci.api.NumberInterval;
 import com.yanny.aci.api.Rect;
 import com.yanny.ali.jei.compatibility.jei.JeiLootSlotWidget;
 import mezz.jei.api.gui.ingredient.IRecipeSlotDrawable;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
-import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.navigation.ScreenPosition;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.item.ItemStack;
 import org.jetbrains.annotations.Nullable;
+import org.joml.Matrix3x2fStack;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -92,14 +92,14 @@ public abstract class MixinJeiLootSlotWidget {
 
     @SuppressWarnings("removal")
     @Inject(method = "drawWidget", at = @At("HEAD"), cancellable = true)
-    private void aliopt$fastDrawWidget(GuiGraphics guiGraphics, double mouseX, double mouseY, CallbackInfo ci) {
+    private void aliopt$fastDrawWidget(GuiGraphicsExtractor guiGraphics, double mouseX, double mouseY, CallbackInfo ci) {
         if (!AlioptConfig.enableClientRenderOpt()) {
             return;
         }
-        PoseStack stack = guiGraphics.pose();
-        stack.translate(1.0f, 1.0f, 0.0f);
+        Matrix3x2fStack stack = guiGraphics.pose();
+        stack.translate(1.0f, 1.0f);
         this.slotDrawable.draw(guiGraphics);
-        stack.translate(-1.0f, -1.0f, 0.0f);
+        stack.translate(-1.0f, -1.0f);
 
         ItemStack displayed = this.slotDrawable.getDisplayedItemStack().orElse(ItemStack.EMPTY);
         if (!this.aliopt$hasLastDisplayed || displayed != this.aliopt$lastDisplayed) {
@@ -117,19 +117,19 @@ public abstract class MixinJeiLootSlotWidget {
                 this.aliopt$cachedCountWidth = font.width(countText);
             }
             int negWidth = -this.aliopt$cachedCountWidth;
-            stack.pushPose();
-            stack.translate((float) this.rect.x(), (float) this.rect.y(), 0.0f);
+            stack.pushMatrix();
+            stack.translate((float) this.rect.x(), (float) this.rect.y());
             if (this.isRange) {
-                stack.translate(17.0f, 13.0f, 200.0f);
-                stack.pushPose();
-                stack.scale(0.5f, 0.5f, 0.5f);
-                guiGraphics.drawString(font, countText, negWidth, 0, 0xFFFFFF, false);
-                stack.popPose();
+                stack.translate(17.0f, 13.0f);
+                stack.pushMatrix();
+                stack.scale(0.5f);
+                guiGraphics.text(font, countText, negWidth, 0, -1, false);
+                stack.popMatrix();
             } else {
-                stack.translate(18.0f, 10.0f, 200.0f);
-                guiGraphics.drawString(font, countText, negWidth, 0, 0xFFFFFF, true);
+                stack.translate(18.0f, 10.0f);
+                guiGraphics.text(font, countText, negWidth, 0, -1, true);
             }
-            stack.popPose();
+            stack.popMatrix();
         }
         ci.cancel();
     }

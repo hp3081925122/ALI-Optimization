@@ -7,7 +7,7 @@ import com.yanny.ali.api.ListNode;
 import net.minecraft.core.Holder;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.entity.ai.village.poi.PoiType;
-import net.minecraft.world.entity.npc.VillagerProfession;
+import net.minecraft.world.entity.npc.villager.VillagerProfession;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.Block;
@@ -109,7 +109,7 @@ public final class ClientProcessHelper {
         if (cached != null && cachedPoiRegistrySize == currentSize) {
             return cached;
         }
-        List<Holder.Reference<PoiType>> built = BuiltInRegistries.POINT_OF_INTEREST_TYPE.holders().toList();
+        List<Holder.Reference<PoiType>> built = BuiltInRegistries.POINT_OF_INTEREST_TYPE.listElements().toList();
         cachedPoiHolders = built;
         cachedPoiRegistrySize = currentSize;
         return built;
