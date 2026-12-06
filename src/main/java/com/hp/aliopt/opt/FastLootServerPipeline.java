@@ -4,6 +4,7 @@ import com.google.common.base.Suppliers;
 import com.hp.aliopt.Aliopt;
 import com.hp.aliopt.config.AlioptConfig;
 import com.hp.aliopt.mixin.accessor.AbstractServerAccessor;
+import com.hp.aliopt.mixin.accessor.AliServerRegistryAccessor;
 import com.hp.aliopt.mixin.accessor.CompositeEntryBaseAccessor;
 import com.hp.aliopt.mixin.accessor.LootItemAccessor;
 import com.hp.aliopt.mixin.accessor.LootPoolAccessor;
@@ -932,7 +933,9 @@ public final class FastLootServerPipeline {
             ResourceLocation location = page.tableId();
             TooltipContext.set(location);
             try {
-                PageTable table = new PageTable(serverRegistry, pending.lootTable, location, fakeLootTables, plainNodeNsBox);
+                boolean preferPlainNode = pending.lootTable != null
+                        && (pending.kind != PageKind.BLOCK || !hideDefaultBlockLoot);
+                PageTable table = new PageTable(serverRegistry, pending.lootTable, location, fakeLootTables, plainNodeNsBox, preferPlainNode);
                 long t0 = diag ? System.nanoTime() : 0L;
                 List<Candidate> lootModifiers = filterByItems(getCandidates(pending, boundLootModifiers), table, attachedLootModifiers);
                 if (diag) {
@@ -1480,8 +1483,13 @@ public final class FastLootServerPipeline {
         buf.writeInt(lootNodes.size());
         for (Map.Entry<ResourceLocation, IDataNode> entry : lootNodes.entrySet()) {
             int startOfEntry = buf.writerIndex();
-            buf.writeResourceLocation(entry.getKey());
-            buf.writeResourceLocation(entry.getValue().getId());
+            if (AlioptConfig.enableEncodeDecodeOpt()) {
+                WireCodecOptHelper.writeResourceLocation(buf, entry.getKey());
+                WireCodecOptHelper.writeResourceLocation(buf, entry.getValue().getId());
+            } else {
+                buf.writeResourceLocation(entry.getKey());
+                buf.writeResourceLocation(entry.getValue().getId());
+            }
             if (NetworkUtils.writeNodeData("ali", serverRegistry, buf, entry.getKey(), entry.getValue())) {
                 ++successfulNodes;
             } else {
@@ -1597,23 +1605,44 @@ public final class FastLootServerPipeline {
         if (candidates.isEmpty()) {
             return candidates;
         }
-        boolean allGuaranteed = true;
+        boolean allDecided = true;
+        boolean anyRejected = false;
         for (int i = 0; i < candidates.size(); ++i) {
-            if (!isAlwaysMatchingBounded(candidates.get(i))) {
-                allGuaranteed = false;
-                break;
+            Candidate c = candidates.get(i);
+            if (isAlwaysMatchingBounded(c)) {
+                continue;
             }
+            if (c.unbounded && c.operations.isEmpty()) {
+                anyRejected = true;
+                continue;
+            }
+            allDecided = false;
+            break;
         }
-        if (allGuaranteed) {
-            for (int i = 0; i < candidates.size(); ++i) {
-                attachedLootModifiers.add(candidates.get(i).source);
+        if (allDecided) {
+            if (!anyRejected) {
+                for (int i = 0; i < candidates.size(); ++i) {
+                    attachedLootModifiers.add(candidates.get(i).source);
+                }
+                return candidates;
             }
-            return candidates;
+            ArrayList<Candidate> kept = new ArrayList<>(candidates.size());
+            for (int i = 0; i < candidates.size(); ++i) {
+                Candidate c = candidates.get(i);
+                if (!(c.unbounded && c.operations.isEmpty())) {
+                    kept.add(c);
+                    attachedLootModifiers.add(c.source);
+                }
+            }
+            return kept;
         }
         List<ItemStack> items = table.getItems();
         ArrayList<Candidate> matched = new ArrayList<>(candidates.size());
         for (int i = 0; i < candidates.size(); ++i) {
             Candidate c = candidates.get(i);
+            if (c.unbounded && c.operations.isEmpty()) {
+                continue;
+            }
             if (isAlwaysMatchingBounded(c) || matchesItems(c, items)) {
                 matched.add(c);
                 attachedLootModifiers.add(c.source);
@@ -1764,35 +1793,54 @@ public final class FastLootServerPipeline {
     }
 
     /**
-     * 针对仅含原版标准条目（LootItem / EmptyLootItem / TagEntry / 组合条目）的战利品表直接提取物品列表，
+     * 针对仅含原版标准条目（LootItem / EmptyLootItem / TagEntry / 组合条目 / NestedLootTable）的战利品表直接提取物品列表，
      * 避免在 filterByItems 阶段为最终会被跳过的默认方块表构建整棵 LootTableNode 与 TooltipNode 树。
-     * 遇到 NestedLootTable、DynamicLoot 或任意自定义模组条目时返回 false 并回退到原版 getPlainNode()。
+     * 遇到 DynamicLoot 或任意自定义模组条目时返回 false 并回退到原版 getPlainNode()。
      */
     private static boolean tryCollectSimpleTableItems(
             AliServerRegistry serverRegistry,
             LootTable lootTable,
-            List<ItemStack> out
+            List<LootItemFunction> inheritedFunctions,
+            List<ItemStack> out,
+            @Nullable Set<ResourceLocation> visited,
+            int depth
     ) {
+        if (depth > 16) {
+            return false;
+        }
         LootTableAccessor tableAcc = (LootTableAccessor) (Object) lootTable;
         List<LootPool> pools = tableAcc.aliopt$getPools();
-        List<LootItemFunction> tableFunctions = tableAcc.aliopt$getFunctions();
+        List<LootItemFunction> tableFunctions = combineFunctions(inheritedFunctions, tableAcc.aliopt$getFunctions());
         for (int i = 0; i < pools.size(); ++i) {
             LootPoolAccessor poolAcc = (LootPoolAccessor) (Object) pools.get(i);
-            List<LootItemFunction> poolFunctions = poolAcc.aliopt$getFunctions();
+            List<LootItemFunction> poolFunctions = combineFunctions(tableFunctions, poolAcc.aliopt$getFunctions());
             List<LootPoolEntryContainer> entries = poolAcc.aliopt$getEntries();
-            if (!tryCollectSimpleEntries(serverRegistry, entries, tableFunctions, poolFunctions, out, 0)) {
+            if (!tryCollectSimpleEntries(serverRegistry, entries, poolFunctions, out, visited, depth)) {
                 return false;
             }
         }
         return true;
     }
 
+    private static List<LootItemFunction> combineFunctions(List<LootItemFunction> outer, List<LootItemFunction> inner) {
+        if (outer.isEmpty()) {
+            return inner;
+        }
+        if (inner.isEmpty()) {
+            return outer;
+        }
+        ArrayList<LootItemFunction> merged = new ArrayList<>(outer.size() + inner.size());
+        merged.addAll(outer);
+        merged.addAll(inner);
+        return merged;
+    }
+
     private static boolean tryCollectSimpleEntries(
             AliServerRegistry serverRegistry,
             List<LootPoolEntryContainer> entries,
-            List<LootItemFunction> tableFunctions,
-            List<LootItemFunction> poolFunctions,
+            List<LootItemFunction> inheritedFunctions,
             List<ItemStack> out,
+            @Nullable Set<ResourceLocation> visited,
             int depth
     ) {
         if (depth > 16) {
@@ -1804,11 +1852,8 @@ public final class FastLootServerPipeline {
             if (cls == LootItem.class) {
                 ItemStack stack = ((LootItemAccessor) (Object) entry).aliopt$getItem().value().getDefaultInstance();
                 List<LootItemFunction> entryFunctions = ((LootPoolSingletonAccessor) (Object) entry).aliopt$getFunctions();
-                if (!tableFunctions.isEmpty()) {
-                    stack = TooltipUtils.getItemStack(serverRegistry, stack, tableFunctions);
-                }
-                if (!poolFunctions.isEmpty()) {
-                    stack = TooltipUtils.getItemStack(serverRegistry, stack, poolFunctions);
+                if (!inheritedFunctions.isEmpty()) {
+                    stack = TooltipUtils.getItemStack(serverRegistry, stack, inheritedFunctions);
                 }
                 if (!entryFunctions.isEmpty()) {
                     stack = TooltipUtils.getItemStack(serverRegistry, stack, entryFunctions);
@@ -1822,8 +1867,36 @@ public final class FastLootServerPipeline {
                 out.addAll(ParseOptHelper.resolveTagToStacks(((TagEntryAccessor) (Object) entry).aliopt$getTag()));
             } else if (cls == AlternativesEntry.class || cls == EntryGroup.class || cls == SequentialEntry.class) {
                 List<LootPoolEntryContainer> children = ((CompositeEntryBaseAccessor) (Object) entry).aliopt$getChildren();
-                if (!tryCollectSimpleEntries(serverRegistry, children, tableFunctions, poolFunctions, out, depth + 1)) {
+                if (!tryCollectSimpleEntries(serverRegistry, children, inheritedFunctions, out, visited, depth + 1)) {
                     return false;
+                }
+            } else if (cls == NestedLootTable.class) {
+                List<LootItemFunction> nestedFunctions = combineFunctions(
+                        inheritedFunctions,
+                        ((LootPoolSingletonAccessor) (Object) entry).aliopt$getFunctions()
+                );
+                var contents = ((NestedLootTableAccessor) (Object) entry).aliopt$getContents();
+                if (contents.left().isPresent()) {
+                    ResourceLocation refId = contents.left().get().location();
+                    LootTable nested = ((AliServerRegistryAccessor) (Object) serverRegistry).aliopt$getLootTableMap().get(refId);
+                    if (nested == null) {
+                        continue;
+                    }
+                    Set<ResourceLocation> seen = visited != null ? visited : new HashSet<>(4);
+                    if (!seen.add(refId)) {
+                        continue;
+                    }
+                    try {
+                        if (!tryCollectSimpleTableItems(serverRegistry, nested, nestedFunctions, out, seen, depth + 1)) {
+                            return false;
+                        }
+                    } finally {
+                        seen.remove(refId);
+                    }
+                } else if (contents.right().isPresent()) {
+                    if (!tryCollectSimpleTableItems(serverRegistry, contents.right().get(), nestedFunctions, out, visited, depth + 1)) {
+                        return false;
+                    }
                 }
             } else {
                 return false;
@@ -1952,6 +2025,7 @@ public final class FastLootServerPipeline {
         private final ResourceLocation location;
         private final Map<ResourceLocation, LootTable> fakeLootTables;
         private final long @Nullable [] plainNodeNsBox;
+        private final boolean preferPlainNode;
         @Nullable
         private LootTableNode plainNode;
         @Nullable
@@ -1959,12 +2033,13 @@ public final class FastLootServerPipeline {
         @Nullable
         private List<ItemStack> items;
 
-        private PageTable(AliServerRegistry serverRegistry, @Nullable LootTable lootTable, ResourceLocation location, Map<ResourceLocation, LootTable> fakeLootTables, long @Nullable [] plainNodeNsBox) {
+        private PageTable(AliServerRegistry serverRegistry, @Nullable LootTable lootTable, ResourceLocation location, Map<ResourceLocation, LootTable> fakeLootTables, long @Nullable [] plainNodeNsBox, boolean preferPlainNode) {
             this.serverRegistry = serverRegistry;
             this.lootTable = lootTable;
             this.location = location;
             this.fakeLootTables = fakeLootTables;
             this.plainNodeNsBox = plainNodeNsBox;
+            this.preferPlainNode = preferPlainNode;
         }
 
         @NotNull
@@ -1995,8 +2070,9 @@ public final class FastLootServerPipeline {
                     if (this.lootTable != null) {
                         if (this.plainNode != null) {
                             collectItemsInto(this.plainNode, collected);
-                        } else if (!AlioptConfig.enablePageCollectionOpt()
-                                || !tryCollectSimpleTableItems(this.serverRegistry, this.lootTable, collected)) {
+                        } else if (this.preferPlainNode
+                                || !AlioptConfig.enablePageCollectionOpt()
+                                || !tryCollectSimpleTableItems(this.serverRegistry, this.lootTable, Collections.emptyList(), collected, null, 0)) {
                             collected.clear();
                             collectItemsInto(this.getPlainNode(), collected);
                         }

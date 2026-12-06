@@ -2,6 +2,8 @@ package com.hp.aliopt.mixin;
 
 import com.hp.aliopt.config.AlioptConfig;
 import com.hp.aliopt.mixin.accessor.TooltipNodeInvoker;
+import com.hp.aliopt.opt.TooltipNodeAccess;
+import com.hp.aliopt.opt.TooltipPaletteAccess;
 import com.yanny.aci.api.ICoreClientUtils;
 import com.yanny.aci.tooltip.CacheKey;
 import com.yanny.aci.tooltip.RawTooltipNode;
@@ -31,7 +33,10 @@ import java.util.Map;
  * 2. 客户端解码时直接按服务端已去重索引表顺序构造 TooltipNode 写入 idToNode，跳过冗余的 CacheKey 哈希查表与 nodeToId 填充。
  */
 @Mixin(value = TooltipNodePalette.class, remap = false)
-public abstract class MixinTooltipNodePalette {
+public abstract class MixinTooltipNodePalette implements TooltipPaletteAccess {
+    @Unique
+    private static final CacheKey ALIOPT_EMPTY_KEY = new CacheKey(null, null, null, null, null, TooltipNode.FLAG_EMPTY, Collections.emptyList());
+
     @Shadow
     @Final
     private Map<CacheKey, TooltipNode> pool;
@@ -91,23 +96,41 @@ public abstract class MixinTooltipNodePalette {
         return Arrays.asList(arr);
     }
 
+    @Override
+    public TooltipNode aliopt$getOrCreateEmpty() {
+        TooltipNode empty = this.aliopt$emptyNode;
+        if (empty != null) {
+            ++this.hits;
+            return empty;
+        }
+        TooltipNode cached = this.pool.get(ALIOPT_EMPTY_KEY);
+        if (cached != null) {
+            this.aliopt$emptyNode = cached;
+            ++this.hits;
+            return cached;
+        }
+        TooltipNode newNode = TooltipNodeInvoker.aliopt$create(ALIOPT_EMPTY_KEY);
+        int id = this.idToNode.size();
+        ((TooltipNodeAccess) (Object) newNode).aliopt$setPaletteId((TooltipNodePalette) (Object) this, id);
+        this.aliopt$emptyNode = newNode;
+        ++this.misses;
+        this.pool.put(ALIOPT_EMPTY_KEY, newNode);
+        this.nodeToId.put(newNode, id);
+        this.idToNode.add(newNode);
+        return newNode;
+    }
+
     @Inject(method = "getOrCreate", at = @At("HEAD"), cancellable = true)
     private void aliopt$fastGetOrCreate(CacheKey key, CallbackInfoReturnable<TooltipNode> cir) {
         if (!AlioptConfig.enableFastTooltipPalette()) {
             return;
         }
         if ((key.flags() & TooltipNode.FLAG_EMPTY) != 0) {
-            if (this.aliopt$emptyNode != null) {
-                ++this.hits;
-                cir.setReturnValue(this.aliopt$emptyNode);
-                return;
-            }
+            cir.setReturnValue(this.aliopt$getOrCreateEmpty());
+            return;
         }
         TooltipNode cached = this.pool.get(key);
         if (cached != null) {
-            if ((key.flags() & TooltipNode.FLAG_EMPTY) != 0) {
-                this.aliopt$emptyNode = cached;
-            }
             ++this.hits;
             cir.setReturnValue(cached);
             return;
@@ -125,14 +148,24 @@ public abstract class MixinTooltipNodePalette {
                 children
         );
         TooltipNode newNode = TooltipNodeInvoker.aliopt$create(storedKey);
-        if ((key.flags() & TooltipNode.FLAG_EMPTY) != 0) {
-            this.aliopt$emptyNode = newNode;
-        }
+        int id = this.idToNode.size();
+        ((TooltipNodeAccess) (Object) newNode).aliopt$setPaletteId((TooltipNodePalette) (Object) this, id);
         ++this.misses;
         this.pool.put(storedKey, newNode);
-        this.nodeToId.put(newNode, this.idToNode.size());
+        this.nodeToId.put(newNode, id);
         this.idToNode.add(newNode);
         cir.setReturnValue(newNode);
+    }
+
+    @Inject(method = "getNodeId", at = @At("HEAD"), cancellable = true)
+    private void aliopt$fastGetNodeId(TooltipNode node, CallbackInfoReturnable<Integer> cir) {
+        if (!AlioptConfig.enableTooltipBuilderOpt() || node == null) {
+            return;
+        }
+        int id = ((TooltipNodeAccess) (Object) node).aliopt$getPaletteId((TooltipNodePalette) (Object) this);
+        if (id >= 0 && id < this.idToNode.size() && this.idToNode.get(id) == node) {
+            cir.setReturnValue(id);
+        }
     }
 
     @Inject(method = "decode", at = @At("HEAD"), cancellable = true)

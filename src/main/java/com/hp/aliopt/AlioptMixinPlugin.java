@@ -9,14 +9,18 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Mixin 条件加载插件：按运行时已安装模组决定是否启用可选兼容 Mixin（例如 JEI）。
+ * Mixin 条件加载插件：按运行时已安装模组决定是否启用可选兼容 Mixin（JEI / EMI / REI）。
  */
 public final class AlioptMixinPlugin implements IMixinConfigPlugin {
     private boolean jeiLoaded;
+    private boolean emiLoaded;
+    private boolean reiLoaded;
 
     @Override
     public void onLoad(String mixinPackage) {
         this.jeiLoaded = isModLoaded("jei");
+        this.emiLoaded = isModLoaded("emi");
+        this.reiLoaded = isModLoaded("roughlyenoughitems");
     }
 
     private static boolean isModLoaded(String modId) {
@@ -37,6 +41,12 @@ public final class AlioptMixinPlugin implements IMixinConfigPlugin {
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
         if (mixinClassName.contains(".jei.")) {
             return this.jeiLoaded;
+        }
+        if (mixinClassName.contains(".emi.")) {
+            return this.emiLoaded;
+        }
+        if (mixinClassName.contains(".rei.")) {
+            return this.reiLoaded;
         }
         return true;
     }

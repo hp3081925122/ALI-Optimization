@@ -128,6 +128,79 @@ public final class ParseOptHelper {
     }
 
     /**
+     * 判断 TagKey 是否包含任意非空物品，避免 getCountLimit 为标签分配完整 ItemStack 列表。
+     */
+    public static boolean hasAnyTagItem(TagKey<? extends ItemLike> tag) {
+        Map<TagKey<?>, Item[]> cache = TAG_ITEM_CACHE.get();
+        Item[] items = cache != null ? cache.get(tag) : null;
+        if (items != null) {
+            return items.length > 0;
+        }
+        if (cache != null) {
+            items = resolveTagItemsUncached(tag);
+            cache.put(tag, items);
+            return items.length > 0;
+        }
+        return resolveTagHasAnyUncached(tag);
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static boolean resolveTagHasAnyUncached(TagKey<? extends ItemLike> tag) {
+        Registry registry = BuiltInRegistries.REGISTRY.get(tag.registry().location());
+        if (registry == null) {
+            return false;
+        }
+        Optional<HolderSet.Named<?>> opt = registry.getTag(tag);
+        if (opt.isEmpty()) {
+            return false;
+        }
+        for (Holder<?> holder : opt.get()) {
+            Object value = holder.value();
+            if (value instanceof ItemLike itemLike && !itemLike.asItem().getDefaultInstance().isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 将 TagKey 展开为共享不可变 ItemStack 列表（供写时复制 ItemNode 复用），无缓存作用域时返回独立列表。
+     */
+    public static List<ItemStack> resolveTagToSharedStacks(TagKey<? extends ItemLike> tag) {
+        Map<TagKey<?>, Item[]> cache = TAG_ITEM_CACHE.get();
+        Item[] items = cache != null ? cache.get(tag) : null;
+        if (items == null) {
+            items = resolveTagItemsUncached(tag);
+            if (cache != null) {
+                cache.put(tag, items);
+            }
+        }
+        if (items.length == 0) {
+            return Collections.emptyList();
+        }
+        ItemStack[] arr = new ItemStack[items.length];
+        int count = 0;
+        for (int i = 0; i < items.length; ++i) {
+            ItemStack stack = items[i].getDefaultInstance();
+            if (!stack.isEmpty()) {
+                arr[count++] = stack;
+            }
+        }
+        if (count == 0) {
+            return Collections.emptyList();
+        }
+        if (count == 1) {
+            return Collections.singletonList(arr[0]);
+        }
+        if (count != arr.length) {
+            ItemStack[] trimmed = new ItemStack[count];
+            System.arraycopy(arr, 0, trimmed, 0, count);
+            return List.of(trimmed);
+        }
+        return List.of(arr);
+    }
+
+    /**
      * 将 TagKey 展开为可变 ItemStack 列表，并在作用域内复用去重后的 Item 数组。
      */
     @SuppressWarnings({"unchecked", "rawtypes"})

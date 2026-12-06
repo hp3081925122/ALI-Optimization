@@ -3,6 +3,7 @@ package com.hp.aliopt.mixin.client;
 import com.hp.aliopt.Aliopt;
 import com.hp.aliopt.config.AlioptConfig;
 import com.hp.aliopt.opt.ClientProcessHelper;
+import com.hp.aliopt.opt.ClientRenderOptHelper;
 import com.hp.aliopt.opt.FastCompressionUtils;
 import com.hp.aliopt.opt.ParseOptHelper;
 import com.yanny.aci.CommonLogUtils;
@@ -10,16 +11,21 @@ import com.yanny.ali.api.IClientUtils;
 import com.yanny.ali.api.IDataNode;
 import com.yanny.ali.api.IItemNode;
 import com.yanny.ali.compatibility.common.GenericUtils;
+import com.yanny.ali.compatibility.common.TradeLootType;
+import com.yanny.ali.compatibility.common.TraderHeader;
 import com.yanny.ali.network.LootDataReader;
 import io.netty.buffer.ByteBuf;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.network.RegistryFriendlyByteBuf;
+import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.entity.npc.VillagerProfession;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.Block;
 import org.jetbrains.annotations.Nullable;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -40,11 +46,16 @@ import java.util.function.Predicate;
  */
 @Mixin(value = GenericUtils.class, remap = false)
 public abstract class MixinGenericUtils {
+    @Shadow
+    @Final
+    private static int DOTS_WIDTH;
+
     @Unique
     private static final ThreadLocal<Long> ALIOPT_PROCESS_START_NS = new ThreadLocal<>();
 
     @Inject(method = "processData", at = @At("HEAD"))
     private static void aliopt$onProcessDataStart(CallbackInfo ci) {
+        ClientRenderOptHelper.clearClientCaches();
         if (AlioptConfig.enableDiagnosticTimingLog()) {
             ALIOPT_PROCESS_START_NS.set(System.nanoTime());
         }
@@ -147,5 +158,37 @@ public abstract class MixinGenericUtils {
             return ClientProcessHelper.memoizeVisibility(isVisible);
         }
         return isVisible;
+    }
+
+    @Inject(method = "getFallbackText", at = @At("HEAD"), cancellable = true)
+    private static void aliopt$fastGetFallbackText(String fallback, CallbackInfoReturnable<String> cir) {
+        if (AlioptConfig.enableViewerCompatOpt()) {
+            cir.setReturnValue(ClientRenderOptHelper.getFallbackTextFast(fallback));
+        }
+    }
+
+    @Inject(method = "ellipsis", at = @At("HEAD"), cancellable = true)
+    private static void aliopt$fastEllipsis(String text, String fallback, int maxWidth, CallbackInfoReturnable<Component> cir) {
+        if (AlioptConfig.enableViewerCompatOpt()) {
+            cir.setReturnValue(ClientRenderOptHelper.ellipsisFast(text, fallback, maxWidth, DOTS_WIDTH));
+        }
+    }
+
+    @Inject(method = "prepareTraderHeader", at = @At("HEAD"), cancellable = true)
+    private static void aliopt$cachedTraderHeaderHead(TradeLootType type, int maxWidth, CallbackInfoReturnable<TraderHeader> cir) {
+        if (!AlioptConfig.enableViewerCompatOpt()) {
+            return;
+        }
+        TraderHeader cached = ClientRenderOptHelper.getCachedTraderHeader(type, maxWidth);
+        if (cached != null) {
+            cir.setReturnValue(cached);
+        }
+    }
+
+    @Inject(method = "prepareTraderHeader", at = @At("RETURN"))
+    private static void aliopt$cachedTraderHeaderReturn(TradeLootType type, int maxWidth, CallbackInfoReturnable<TraderHeader> cir) {
+        if (AlioptConfig.enableViewerCompatOpt() && cir.getReturnValue() != null) {
+            ClientRenderOptHelper.putCachedTraderHeader(type, maxWidth, cir.getReturnValue());
+        }
     }
 }

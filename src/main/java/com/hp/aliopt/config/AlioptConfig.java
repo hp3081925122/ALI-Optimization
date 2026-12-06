@@ -18,11 +18,18 @@ public final class AlioptConfig {
     private static final ModConfigSpec.BooleanValue ENABLE_FAST_TOOLTIP_PALETTE;
     private static final ModConfigSpec.BooleanValue ENABLE_PAGE_COLLECTION_OPT;
     private static final ModConfigSpec.BooleanValue ENABLE_PARSE_AND_ENCODE_OPT;
+    private static final ModConfigSpec.BooleanValue ENABLE_NUMBER_EXPR_OPT;
+    private static final ModConfigSpec.BooleanValue ENABLE_TOOLTIP_BUILDER_OPT;
+    private static final ModConfigSpec.BooleanValue ENABLE_REGISTRY_HOT_PATH_OPT;
+    private static final ModConfigSpec.BooleanValue ENABLE_ENCODE_DECODE_OPT;
+    private static final ModConfigSpec.BooleanValue ENABLE_ENTITY_SCAN_OPT;
     private static final ModConfigSpec.BooleanValue SKIP_UNREGISTERED_TRADER_SCAN;
     private static final ModConfigSpec.BooleanValue ENABLE_DIAGNOSTIC_TIMING_LOG;
 
     private static final ModConfigSpec.BooleanValue ENABLE_JEI_INDEXING_OPT;
     private static final ModConfigSpec.BooleanValue ENABLE_CLIENT_PROCESS_OPT;
+    private static final ModConfigSpec.BooleanValue ENABLE_CLIENT_RENDER_OPT;
+    private static final ModConfigSpec.BooleanValue ENABLE_VIEWER_COMPAT_OPT;
 
     static {
         ModConfigSpec.Builder common = new ModConfigSpec.Builder();
@@ -92,6 +99,41 @@ public final class AlioptConfig {
                 )
                 .define("enableParseAndEncodeOpt", true);
 
+        ENABLE_NUMBER_EXPR_OPT = common
+                .comment(
+                        "优化 NumberExpr 表达式常量池、零流算术折叠、写时复制 transform 以及 NodeUtils 权重与条件只读扫描。",
+                        "Optimize NumberExpr constant interning, stream-free arithmetic folding, copy-on-write transform, and read-only weight/condition scans in NodeUtils."
+                )
+                .define("enableNumberExprOpt", true);
+
+        ENABLE_TOOLTIP_BUILDER_OPT = common
+                .comment(
+                        "优化 TooltipBuilder 空节点短路与免数组拷贝，复用 TooltipNode 空键并为其提供调色板直查 ID。",
+                        "Optimize TooltipBuilder empty short-circuiting and copy avoidance, reuse TooltipNode empty CacheKey, and attach direct palette IDs."
+                )
+                .define("enableTooltipBuilderOpt", true);
+
+        ENABLE_REGISTRY_HOT_PATH_OPT = common
+                .comment(
+                        "优化 ClassKeyedMap 单表直查、ManagedRegistry 缺失键缓存与免 Optional 装箱，以及 AliServerRegistry 热路径与反向表索引。",
+                        "Optimize ClassKeyedMap single-table lookup, ManagedRegistry missing-key cache and raw lookups, and AliServerRegistry hot paths plus reverse loot table index."
+                )
+                .define("enableRegistryHotPathOpt", true);
+
+        ENABLE_ENCODE_DECODE_OPT = common
+                .comment(
+                        "优化服务端/客户端编解码热路径（原始 int 翻译键字典、ResourceLocation 预编码缓存、CoreListNode 写时复制裁剪、ItemNode 懒加载与写时复制），100% 保持原版线协议兼容。",
+                        "Optimize server/client encode/decode hot paths (primitive int dictionary, ResourceLocation wire cache, CoreListNode copy-on-write prune, ItemNode lazy/COW items) with 100% vanilla wire compatibility."
+                )
+                .define("enableEncodeDecodeOpt", true);
+
+        ENABLE_ENTITY_SCAN_OPT = common
+                .comment(
+                        "优化 EntityLootTableResolver 命名空间实体扫描（按 EntityClasses 跳过非 Mob 实体创建）及 resolveAll 排序与单次解析。",
+                        "Optimize EntityLootTableResolver namespace scanning (skip non-Mob instantiation via EntityClasses) and single-pass resolveAll."
+                )
+                .define("enableEntityScanOpt", true);
+
         SKIP_UNREGISTERED_TRADER_SCAN = common
                 .comment(
                         "跳过进存档主线程上的“未注册商人实体”诊断日志扫描（仅影响控制台警告日志，不影响任何交易或战利品显示）。",
@@ -125,6 +167,20 @@ public final class AlioptConfig {
                         "Optimize client loot data decompression (64KB buffer), memoize item visibility checks, and cache POI lookups for villager job sites."
                 )
                 .define("enableClientProcessOpt", true);
+
+        ENABLE_CLIENT_RENDER_OPT = client
+                .comment(
+                        "优化客户端悬浮提示渲染与槽位绘制（Tooltip 行缓存、ScrollableTooltip 跨实例布局缓存、DecimalFormat 线程复用、NumberOptions 与槽位数量缓存）。",
+                        "Optimize client hover tooltip and slot rendering (tooltip line cache, cross-instance ScrollableTooltip layout cache, ThreadLocal DecimalFormat, cached NumberOptions and slot counts)."
+                )
+                .define("enableClientRenderOpt", true);
+
+        ENABLE_VIEWER_COMPAT_OPT = client
+                .comment(
+                        "优化 JEI / EMI / REI 兼容层（REI O(1) 谓词、EMI 工作站去重与双布局消除、JEI 真实页面双布局与 O(N^2) 槽位查找消除、GenericUtils 文本与商人标题缓存）。",
+                        "Optimize JEI / EMI / REI compatibility layers (O(1) REI predicates, EMI workstation deduplication and double-layout removal, JEI GUI double-layout and O(N^2) slot lookup fixes, GenericUtils text/header caches)."
+                )
+                .define("enableViewerCompatOpt", true);
         client.pop();
         CLIENT_SPEC = client.build();
     }
@@ -172,6 +228,26 @@ public final class AlioptConfig {
         return readBool(ENABLE_PARSE_AND_ENCODE_OPT, true);
     }
 
+    public static boolean enableNumberExprOpt() {
+        return readBool(ENABLE_NUMBER_EXPR_OPT, true);
+    }
+
+    public static boolean enableTooltipBuilderOpt() {
+        return readBool(ENABLE_TOOLTIP_BUILDER_OPT, true);
+    }
+
+    public static boolean enableRegistryHotPathOpt() {
+        return readBool(ENABLE_REGISTRY_HOT_PATH_OPT, true);
+    }
+
+    public static boolean enableEncodeDecodeOpt() {
+        return readBool(ENABLE_ENCODE_DECODE_OPT, true);
+    }
+
+    public static boolean enableEntityScanOpt() {
+        return readBool(ENABLE_ENTITY_SCAN_OPT, true);
+    }
+
     public static boolean skipUnregisteredTraderScan() {
         return readBool(SKIP_UNREGISTERED_TRADER_SCAN, true);
     }
@@ -186,6 +262,14 @@ public final class AlioptConfig {
 
     public static boolean enableClientProcessOpt() {
         return readClientBool(ENABLE_CLIENT_PROCESS_OPT, true);
+    }
+
+    public static boolean enableClientRenderOpt() {
+        return readClientBool(ENABLE_CLIENT_RENDER_OPT, true);
+    }
+
+    public static boolean enableViewerCompatOpt() {
+        return readClientBool(ENABLE_VIEWER_COMPAT_OPT, true);
     }
 
     private static boolean readBool(ModConfigSpec.BooleanValue value, boolean fallback) {
