@@ -111,6 +111,68 @@ public final class ParseOptHelper {
     }
 
     /**
+     * 计算 TagKey 中所有非空物品的最大堆叠上限，避免 1.20.1 getCountLimit 每次展开完整 ItemStack 列表。
+     */
+    public static int getTagMaxStackSize(TagKey<? extends ItemLike> tag) {
+        Map<TagKey<?>, Item[]> cache = TAG_ITEM_CACHE.get();
+        Item[] items = cache != null ? cache.get(tag) : null;
+        if (items == null) {
+            items = resolveTagItemsUncached(tag);
+            if (cache != null) {
+                cache.put(tag, items);
+            }
+        }
+        int max = 0;
+        for (int i = 0; i < items.length; ++i) {
+            ItemStack stack = items[i].getDefaultInstance();
+            if (!stack.isEmpty()) {
+                int s = stack.getMaxStackSize();
+                if (s > max) {
+                    max = s;
+                }
+            }
+        }
+        return max;
+    }
+
+    /**
+     * 将 TagKey 展开为共享不可变 ItemStack 列表（供写时复制 ItemNode 复用）。
+     */
+    public static List<ItemStack> resolveTagToSharedStacks(TagKey<? extends ItemLike> tag) {
+        Map<TagKey<?>, Item[]> cache = TAG_ITEM_CACHE.get();
+        Item[] items = cache != null ? cache.get(tag) : null;
+        if (items == null) {
+            items = resolveTagItemsUncached(tag);
+            if (cache != null) {
+                cache.put(tag, items);
+            }
+        }
+        if (items.length == 0) {
+            return Collections.emptyList();
+        }
+        ItemStack[] arr = new ItemStack[items.length];
+        int count = 0;
+        for (int i = 0; i < items.length; ++i) {
+            ItemStack stack = items[i].getDefaultInstance();
+            if (!stack.isEmpty()) {
+                arr[count++] = stack;
+            }
+        }
+        if (count == 0) {
+            return Collections.emptyList();
+        }
+        if (count == 1) {
+            return Collections.singletonList(arr[0]);
+        }
+        if (count != arr.length) {
+            ItemStack[] trimmed = new ItemStack[count];
+            System.arraycopy(arr, 0, trimmed, 0, count);
+            return List.of(trimmed);
+        }
+        return List.of(arr);
+    }
+
+    /**
      * 将 TagKey 展开为可变 ItemStack 列表，并在作用域内复用去重后的 Item 数组。
      */
     @SuppressWarnings({"unchecked", "rawtypes"})

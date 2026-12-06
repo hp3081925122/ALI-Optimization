@@ -3,9 +3,12 @@ package com.hp.aliopt.mixin;
 import com.hp.aliopt.config.AlioptConfig;
 import com.hp.aliopt.mixin.accessor.LootPoolEntryAccessor;
 import com.hp.aliopt.mixin.accessor.LootPoolSingletonAccessor;
+import com.hp.aliopt.opt.NumberExprOptHelper;
 import com.hp.aliopt.opt.ParseOptHelper;
 import com.mojang.datafixers.util.Either;
 import com.yanny.aci.api.NumberExpr;
+import com.yanny.aci.api.NumberFunctions;
+import com.yanny.aci.api.NumberInterval;
 import com.yanny.aci.tooltip.TooltipNode;
 import com.yanny.ali.api.IServerUtils;
 import com.yanny.ali.configuration.AliConfig;
@@ -20,6 +23,7 @@ import net.minecraft.world.level.storage.loot.entries.LootPoolEntryContainer;
 import net.minecraft.world.level.storage.loot.entries.LootPoolSingletonContainer;
 import net.minecraft.world.level.storage.loot.functions.LootItemFunction;
 import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
+import org.jetbrains.annotations.Nullable;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -213,6 +217,103 @@ public abstract class MixinNodeUtils {
     ) {
         if (AlioptConfig.enableParseAndEncodeOpt() && functions.isEmpty()) {
             cir.setReturnValue(new LootCount(baseCount, Collections.emptyList()));
+        }
+    }
+
+    @Inject(method = "getTotalWeight", at = @At("HEAD"), cancellable = true)
+    private static void aliopt$fastGetTotalWeight(
+            IServerUtils utils,
+            List<LootPoolEntryContainer> entries,
+            List<TooltipNode> conditions,
+            CallbackInfoReturnable<NumberExpr> cir
+    ) {
+        if (!AlioptConfig.enableNumberExprOpt()) {
+            return;
+        }
+        int size = entries.size();
+        if (size == 0) {
+            cir.setReturnValue(NumberExpr.constant(0.0));
+            return;
+        }
+        double constSum = 0.0;
+        ArrayList<NumberExpr> terms = null;
+        for (int i = 0; i < size; ++i) {
+            NumberExpr w = utils.getEntryWeight(utils, entries.get(i), conditions);
+            if (w instanceof NumberExpr.Const c) {
+                constSum += c.value();
+            } else {
+                if (terms == null) {
+                    terms = new ArrayList<>(size - i + 1);
+                    if (constSum != 0.0) {
+                        terms.add(NumberExpr.constant(constSum));
+                        constSum = 0.0;
+                    }
+                }
+                terms.add(w);
+            }
+        }
+        if (terms == null) {
+            cir.setReturnValue(NumberExpr.constant(constSum));
+            return;
+        }
+        if (constSum != 0.0) {
+            terms.add(NumberExpr.constant(constSum));
+        }
+        cir.setReturnValue(terms.size() == 1 ? terms.get(0) : NumberExpr.fn(NumberFunctions.ADD, terms));
+    }
+
+    @Inject(method = "firstCondition", at = @At("HEAD"), cancellable = true)
+    private static void aliopt$fastFirstCondition(NumberExpr expr, CallbackInfoReturnable<Integer> cir) {
+        if (AlioptConfig.enableNumberExprOpt()) {
+            cir.setReturnValue(NumberExprOptHelper.firstCondition(expr));
+        }
+    }
+
+    @Inject(method = "findWeight", at = @At("HEAD"), cancellable = true)
+    private static void aliopt$fastFindWeight(NumberExpr sumWeight, NumberExpr weight, CallbackInfoReturnable<@Nullable NumberExpr> cir) {
+        if (AlioptConfig.enableNumberExprOpt()) {
+            cir.setReturnValue(NumberExprOptHelper.findWeight(sumWeight, weight));
+        }
+    }
+
+    @Inject(method = "liftCondition", at = @At("HEAD"), cancellable = true)
+    private static void aliopt$fastLiftCondition(NumberExpr expr, CallbackInfoReturnable<NumberExpr> cir) {
+        if (AlioptConfig.enableNumberExprOpt()) {
+            cir.setReturnValue(NumberExprOptHelper.liftCondition(expr));
+        }
+    }
+
+    @Inject(method = "withUsedConditions", at = @At("HEAD"), cancellable = true)
+    private static void aliopt$fastWithUsedConditions(NumberExpr value, List<TooltipNode> conditions, CallbackInfoReturnable<LootCount> cir) {
+        if (AlioptConfig.enableNumberExprOpt()) {
+            cir.setReturnValue(NumberExprOptHelper.withUsedConditions(value, conditions));
+        }
+    }
+
+    @Inject(
+            method = "getCountLimit(Lcom/mojang/datafixers/util/Either;)Lcom/yanny/aci/api/NumberInterval;",
+            at = @At("HEAD"),
+            cancellable = true
+    )
+    private static void aliopt$fastGetCountLimit(
+            Either<ItemStack, TagKey<? extends ItemLike>> item,
+            CallbackInfoReturnable<@Nullable NumberInterval> cir
+    ) {
+        if (!AlioptConfig.enableParseAndEncodeOpt()) {
+            return;
+        }
+        Optional<ItemStack> left = item.left();
+        if (left.isPresent()) {
+            ItemStack stack = left.get();
+            cir.setReturnValue(stack.isEmpty() ? null : NumberInterval.closed(0.0, stack.getMaxStackSize()));
+            return;
+        }
+        Optional<TagKey<? extends ItemLike>> right = item.right();
+        if (right.isPresent()) {
+            int maxStack = ParseOptHelper.getTagMaxStackSize(right.get());
+            cir.setReturnValue(maxStack > 0 ? NumberInterval.closed(0.0, maxStack) : null);
+        } else {
+            cir.setReturnValue(null);
         }
     }
 }

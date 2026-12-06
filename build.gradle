@@ -20,6 +20,13 @@ repositories {
             includeGroup 'maven.modrinth'
         }
     }
+    maven {
+        name = 'TerraformersMC'
+        url = 'https://maven.terraformersmc.com/releases/'
+        content {
+            includeGroup 'dev.emi'
+        }
+    }
 }
 
 version = project.mod_version
@@ -85,8 +92,9 @@ dependencies {
     implementation fg.deobf("curse.maven:advanced-core-info-1661923:9817090")
     implementation fg.deobf("curse.maven:advanced-loot-info-1205426:9817093")
 
-    // 编译期可选软依赖：JEI 15.x（严禁写入 mods.toml，运行期由 AlioptMixinPlugin 动态判定）
+    // 编译期可选软依赖：JEI 15.x & EMI API（严禁写入 mods.toml，运行期由 AlioptMixinPlugin 动态判定）
     implementation fg.deobf("curse.maven:jei-238222:8778011")
+    compileOnly fg.deobf("dev.emi:emi-forge:1.1.21+1.20.1:api")
 }
 
 tasks.named('processResources', ProcessResources).configure {
