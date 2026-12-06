@@ -1,0 +1,25 @@
+# Gradle & Build
+.gradle/
+build/
+run/
+run-data/
+mcmodsrepo/
+
+# 迁移文档与临时诊断资料（不上传到 GitHub）
+*迁移文档*.md
+docs/迁移/
+
+# IDE & OS
+.idea/
+.vscode/
+*.iml
+*.ipr
+*.iws
+out/
+*.class
+*.log
+*.jar
+!gradle/wrapper/gradle-wrapper.jar
+.DS_Store
+Thumbs.db
+*.stackdump
