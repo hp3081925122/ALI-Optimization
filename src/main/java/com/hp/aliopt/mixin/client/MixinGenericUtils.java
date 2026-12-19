@@ -26,9 +26,7 @@ import net.minecraft.world.entity.npc.villager.VillagerProfession;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.Block;
 import org.jetbrains.annotations.Nullable;
-import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -49,9 +47,6 @@ import java.util.function.Predicate;
  */
 @Mixin(value = GenericUtils.class, remap = false)
 public abstract class MixinGenericUtils {
-    @Shadow
-    @Final
-    private static int DOTS_WIDTH;
 
     @Unique
     private static final ThreadLocal<Long> ALIOPT_PROCESS_START_NS = new ThreadLocal<>();
@@ -173,7 +168,7 @@ public abstract class MixinGenericUtils {
     @Inject(method = "ellipsis", at = @At("HEAD"), cancellable = true)
     private static void aliopt$fastEllipsis(String text, String fallback, int maxWidth, CallbackInfoReturnable<Component> cir) {
         if (AlioptConfig.enableViewerCompatOpt()) {
-            cir.setReturnValue(ClientRenderOptHelper.ellipsisFast(text, fallback, maxWidth, DOTS_WIDTH));
+            cir.setReturnValue(ClientRenderOptHelper.ellipsisFast(text, fallback, maxWidth));
         }
     }
 

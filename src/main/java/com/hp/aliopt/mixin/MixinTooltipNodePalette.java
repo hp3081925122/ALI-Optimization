@@ -2,6 +2,7 @@ package com.hp.aliopt.mixin;
 
 import com.hp.aliopt.config.AlioptConfig;
 import com.hp.aliopt.mixin.accessor.TooltipNodeInvoker;
+import com.hp.aliopt.opt.DeferredTooltipNodes;
 import com.hp.aliopt.opt.TooltipNodeAccess;
 import com.hp.aliopt.opt.TooltipPaletteAccess;
 import com.yanny.aci.CommonLogUtils;
@@ -59,6 +60,26 @@ public abstract class MixinTooltipNodePalette implements TooltipPaletteAccess {
 
     @Shadow
     private int misses;
+
+    @Unique
+    private int aliopt$decodedCount;
+
+    @Unique
+    private TooltipNode aliopt$decoded(CacheKey key, int id) {
+        TooltipNode node = TooltipNodeInvoker.aliopt$create(key);
+        ((TooltipNodeAccess) (Object) node).aliopt$setPaletteId((TooltipNodePalette) (Object) this, id);
+        return node;
+    }
+
+    // 纯读取只用节点中的编号。首次在解码后的调色板中创建节点时再补齐内容索引。
+    @Unique
+    private void aliopt$indexDecoded() {
+        for (int i = 0; i < this.aliopt$decodedCount; ++i) {
+            TooltipNode node = this.idToNode.get(i);
+            this.pool.putIfAbsent(((TooltipNodeAccess) (Object) node).aliopt$decodedKey(), node);
+        }
+        this.aliopt$decodedCount = 0;
+    }
 
     @Unique
     private final Map<String, String> aliopt$stringPool = new HashMap<>(4096);
@@ -127,6 +148,9 @@ public abstract class MixinTooltipNodePalette implements TooltipPaletteAccess {
 
     @Inject(method = "getOrCreate", at = @At("HEAD"), cancellable = true)
     private void aliopt$fastGetOrCreate(CacheKey key, CallbackInfoReturnable<TooltipNode> cir) {
+        if (this.aliopt$decodedCount != 0) {
+            this.aliopt$indexDecoded();
+        }
         if (!AlioptConfig.enableFastTooltipPalette()) {
             return;
         }
@@ -164,7 +188,7 @@ public abstract class MixinTooltipNodePalette implements TooltipPaletteAccess {
 
     @Inject(method = "getNodeId", at = @At("HEAD"), cancellable = true)
     private void aliopt$fastGetNodeId(TooltipNode node, CallbackInfoReturnable<Integer> cir) {
-        if (!AlioptConfig.enableTooltipBuilderOpt() || node == null) {
+        if (node == null) {
             return;
         }
         int id = ((TooltipNodeAccess) (Object) node).aliopt$getPaletteId((TooltipNodePalette) (Object) this);
@@ -178,175 +202,154 @@ public abstract class MixinTooltipNodePalette implements TooltipPaletteAccess {
         if (!AlioptConfig.enableFastTooltipPalette()) {
             return;
         }
-        int size = buf.readVarInt();
+        this.aliopt$decodedCount = 0;
         this.idToNode.clear();
         this.pool.clear();
         this.nodeToId.clear();
         this.aliopt$stringPool.clear();
         this.aliopt$emptyNode = null;
-        if (this.idToNode instanceof ArrayList<TooltipNode> arr) {
-            arr.ensureCapacity(size);
-        }
-
-        TooltipNode sharedEmpty = null;
-        ArrayList<Object[]> deferred = null;
-
-        for (int i = 0; i < size; ++i) {
-            short flags = buf.readShort();
-            if ((flags & TooltipNode.FLAG_EMPTY) != 0) {
-                if (sharedEmpty == null) {
-                    sharedEmpty = TooltipNodeInvoker.aliopt$create(ALIOPT_EMPTY_KEY);
-                }
-                this.idToNode.add(sharedEmpty);
-                continue;
+        boolean success = false;
+        try {
+            int size = buf.readVarInt();
+            if (size < 0 || size > buf.readableBytes() / 2) {
+                throw new IllegalArgumentException("Invalid tooltip palette size " + size);
+            }
+            if (this.idToNode instanceof ArrayList<TooltipNode> arr) {
+                arr.ensureCapacity(size);
             }
 
-            String key = null;
-            if ((flags & TooltipNode.FLAG_HAS_KEY) != 0) {
-                if ((flags & TooltipNode.FLAG_INDEX_KEY) != 0) {
-                    key = utils.getTranslationKey(buf.readVarInt());
-                    if (key == null) {
-                        CommonLogUtils.getLogger(utils.getModId()).warn("Unable to decode indexed key! Version mismatch!");
-                        key = CoreLang.Utils.NOT_IMPLEMENTED.singular();
-                    }
-                } else {
-                    key = aliopt$dedupString(buf.readUtf());
-                }
-            }
+            DeferredTooltipNodes deferred = null;
 
-            Component component = (flags & TooltipNode.FLAG_COMPONENT) != 0
-                    ? ComponentSerialization.TRUSTED_STREAM_CODEC.decode(buf)
-                    : null;
-            TooltipNumber number = (flags & TooltipNode.FLAG_NUMBER) != 0
-                    ? TooltipNumber.decode(buf)
-                    : null;
-            List<NumberInterval> intervals = (flags & TooltipNode.FLAG_INTERVALS) != 0
-                    ? aliopt$readIntervals(buf)
-                    : null;
-
-            List<String> valList = null;
-            if ((flags & TooltipNode.FLAG_HAS_VALUE) != 0) {
-                int valCount = buf.readVarInt();
-                if (valCount == 0) {
-                    valList = Collections.emptyList();
-                } else if (valCount == 1) {
-                    valList = Collections.singletonList(aliopt$dedupString(buf.readUtf()));
-                } else {
-                    String[] deduped = new String[valCount];
-                    for (int v = 0; v < valCount; ++v) {
-                        deduped[v] = aliopt$dedupString(buf.readUtf());
+            for (int i = 0; i < size; ++i) {
+                short flags = buf.readShort();
+                if ((flags & TooltipNode.FLAG_EMPTY) != 0) {
+                    TooltipNode empty = this.aliopt$decoded(ALIOPT_EMPTY_KEY, i);
+                    if (this.aliopt$emptyNode == null) {
+                        this.aliopt$emptyNode = empty;
                     }
-                    valList = Arrays.asList(deduped);
+                    this.idToNode.add(empty);
+                    continue;
                 }
-            }
 
-            int childCount = buf.readVarInt();
-            if (childCount == 0) {
-                CacheKey cacheKey = new CacheKey(key, valList, component, number, intervals, flags, Collections.emptyList());
-                this.idToNode.add(TooltipNodeInvoker.aliopt$create(cacheKey));
-            } else if (childCount == 1) {
-                int cid = buf.readVarInt();
-                if (cid >= 0 && cid < i && this.idToNode.get(cid) != null) {
-                    CacheKey cacheKey = new CacheKey(key, valList, component, number, intervals, flags, Collections.singletonList(this.idToNode.get(cid)));
-                    this.idToNode.add(TooltipNodeInvoker.aliopt$create(cacheKey));
-                } else {
-                    if (deferred == null) {
-                        deferred = new ArrayList<>();
-                    }
-                    deferred.add(new Object[]{i, key, valList, component, number, intervals, flags, new int[]{cid}});
-                    this.idToNode.add(null);
-                }
-            } else {
-                TooltipNode[] childArr = new TooltipNode[childCount];
-                int[] rawIds = null;
-                boolean outOfOrder = false;
-                for (int c = 0; c < childCount; ++c) {
-                    int cid = buf.readVarInt();
-                    if (!outOfOrder && cid >= 0 && cid < i) {
-                        TooltipNode resolved = this.idToNode.get(cid);
-                        if (resolved != null) {
-                            childArr[c] = resolved;
-                            continue;
+                String key = null;
+                if ((flags & TooltipNode.FLAG_HAS_KEY) != 0) {
+                    if ((flags & TooltipNode.FLAG_INDEX_KEY) != 0) {
+                        key = utils.getTranslationKey(buf.readVarInt());
+                        if (key == null) {
+                            CommonLogUtils.getLogger(utils.getModId()).warn("Unable to decode indexed key! Version mismatch!");
+                            key = CoreLang.Utils.NOT_IMPLEMENTED.singular();
                         }
+                    } else {
+                        key = aliopt$dedupString(buf.readUtf());
+                    }
+                }
+
+                Component component = (flags & TooltipNode.FLAG_COMPONENT) != 0
+                        ? ComponentSerialization.TRUSTED_STREAM_CODEC.decode(buf)
+                        : null;
+                TooltipNumber number = (flags & TooltipNode.FLAG_NUMBER) != 0
+                        ? TooltipNumber.decode(buf)
+                        : null;
+                List<NumberInterval> intervals = (flags & TooltipNode.FLAG_INTERVALS) != 0
+                        ? aliopt$readIntervals(buf)
+                        : null;
+
+                List<String> valList = null;
+                if ((flags & TooltipNode.FLAG_HAS_VALUE) != 0) {
+                    int valCount = buf.readVarInt();
+                    if (valCount < 0 || valCount > buf.readableBytes()) {
+                        throw new IllegalArgumentException("Invalid tooltip value count " + valCount);
+                    }
+                    if (valCount == 0) {
+                        valList = Collections.emptyList();
+                    } else if (valCount == 1) {
+                        valList = Collections.singletonList(aliopt$dedupString(buf.readUtf()));
+                    } else {
+                        String[] deduped = new String[valCount];
+                        for (int v = 0; v < valCount; ++v) {
+                            deduped[v] = aliopt$dedupString(buf.readUtf());
+                        }
+                        valList = Arrays.asList(deduped);
+                    }
+                }
+
+                int childCount = buf.readVarInt();
+                if (childCount < 0 || childCount > buf.readableBytes()) {
+                    throw new IllegalArgumentException("Invalid tooltip child count " + childCount);
+                }
+                if (childCount == 0) {
+                    CacheKey cacheKey = new CacheKey(key, valList, component, number, intervals, flags, Collections.emptyList());
+                    this.idToNode.add(this.aliopt$decoded(cacheKey, i));
+                } else if (childCount == 1) {
+                    int cid = buf.readVarInt();
+                    if (cid >= 0 && cid < i && this.idToNode.get(cid) != null) {
+                        CacheKey cacheKey = new CacheKey(key, valList, component, number, intervals, flags, Collections.singletonList(this.idToNode.get(cid)));
+                        this.idToNode.add(this.aliopt$decoded(cacheKey, i));
+                    } else {
+                        if (deferred == null) {
+                            deferred = new DeferredTooltipNodes();
+                        }
+                        deferred.add(i, new CacheKey(key, valList, component, number, intervals, flags, List.of()),
+                                new int[]{cid}, new TooltipNode[1]);
+                        this.idToNode.add(null);
+                    }
+                } else {
+                    TooltipNode[] childArr = new TooltipNode[childCount];
+                    int[] rawIds = null;
+                    boolean outOfOrder = false;
+                    for (int c = 0; c < childCount; ++c) {
+                        int cid = buf.readVarInt();
+                        if (!outOfOrder && cid >= 0 && cid < i) {
+                            TooltipNode resolved = this.idToNode.get(cid);
+                            if (resolved != null) {
+                                childArr[c] = resolved;
+                                continue;
+                            }
+                        }
+                        if (!outOfOrder) {
+                            outOfOrder = true;
+                            rawIds = new int[childCount];
+                            for (int prev = 0; prev < c; ++prev) {
+                                rawIds[prev] = -1;
+                            }
+                        }
+                        rawIds[c] = cid;
                     }
                     if (!outOfOrder) {
-                        outOfOrder = true;
-                        rawIds = new int[childCount];
-                        for (int prev = 0; prev < c; ++prev) {
-                            rawIds[prev] = -1;
-                        }
-                    }
-                    rawIds[c] = cid;
-                }
-                if (!outOfOrder) {
-                    CacheKey cacheKey = new CacheKey(key, valList, component, number, intervals, flags, Arrays.asList(childArr));
-                    this.idToNode.add(TooltipNodeInvoker.aliopt$create(cacheKey));
-                } else {
-                    if (deferred == null) {
-                        deferred = new ArrayList<>();
-                    }
-                    deferred.add(new Object[]{i, key, valList, component, number, intervals, flags, rawIds, childArr});
-                    this.idToNode.add(null);
-                }
-            }
-        }
-
-        // 乱序安全回退：仅当服务端流未按严格拓扑序编码时执行
-        if (deferred != null) {
-            boolean progress = true;
-            while (progress && !deferred.isEmpty()) {
-                progress = false;
-                for (int idx = 0; idx < deferred.size(); ) {
-                    Object[] item = deferred.get(idx);
-                    int nodeIndex = (Integer) item[0];
-                    int[] childIds = (int[]) item[7];
-                    TooltipNode[] preResolved = item.length > 8 ? (TooltipNode[]) item[8] : new TooltipNode[childIds.length];
-                    boolean ready = true;
-                    for (int c = 0; c < childIds.length; ++c) {
-                        if (preResolved[c] == null) {
-                            TooltipNode child = this.idToNode.get(childIds[c]);
-                            if (child == null) {
-                                ready = false;
-                                break;
-                            }
-                            preResolved[c] = child;
-                        }
-                    }
-                    if (ready) {
-                        List<TooltipNode> children = preResolved.length == 1
-                                ? Collections.singletonList(preResolved[0])
-                                : Arrays.asList(preResolved);
-                        @SuppressWarnings("unchecked")
-                        List<String> valList = (List<String>) item[2];
-                        @SuppressWarnings("unchecked")
-                        List<NumberInterval> intervals = (List<NumberInterval>) item[5];
-                        CacheKey cacheKey = new CacheKey(
-                                (String) item[1],
-                                valList,
-                                (Component) item[3],
-                                (TooltipNumber) item[4],
-                                intervals,
-                                (Short) item[6],
-                                children
-                        );
-                        this.idToNode.set(nodeIndex, TooltipNodeInvoker.aliopt$create(cacheKey));
-                        deferred.remove(idx);
-                        progress = true;
+                        CacheKey cacheKey = new CacheKey(key, valList, component, number, intervals, flags, Arrays.asList(childArr));
+                        this.idToNode.add(this.aliopt$decoded(cacheKey, i));
                     } else {
-                        ++idx;
+                        if (deferred == null) {
+                            deferred = new DeferredTooltipNodes();
+                        }
+                        deferred.add(i, new CacheKey(key, valList, component, number, intervals, flags, List.of()),
+                                rawIds, childArr);
+                        this.idToNode.add(null);
                     }
                 }
             }
-        }
 
-        // 解码完成后立即释放临时字符串去重表，不常驻客户端内存
-        this.aliopt$stringPool.clear();
+            if (deferred != null) {
+                deferred.resolve((TooltipNodePalette) (Object) this, this.idToNode);
+            }
+            this.aliopt$decodedCount = size;
+            success = true;
+        } finally {
+            this.aliopt$stringPool.clear();
+            if (!success) {
+                this.idToNode.clear();
+                this.aliopt$emptyNode = null;
+            }
+        }
         ci.cancel();
     }
 
     @Unique
     private static List<NumberInterval> aliopt$readIntervals(RegistryFriendlyByteBuf buf) {
         int count = buf.readVarInt();
+        if (count < 0 || count > buf.readableBytes() / 18) {
+            throw new IllegalArgumentException("Invalid tooltip interval count " + count);
+        }
         if (count == 0) {
             return Collections.emptyList();
         }
@@ -359,6 +362,7 @@ public abstract class MixinTooltipNodePalette implements TooltipPaletteAccess {
 
     @Inject(method = "clear", at = @At("TAIL"))
     private void aliopt$onClear(CallbackInfo ci) {
+        this.aliopt$decodedCount = 0;
         this.aliopt$stringPool.clear();
         this.aliopt$emptyNode = null;
     }

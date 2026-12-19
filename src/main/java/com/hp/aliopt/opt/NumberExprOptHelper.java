@@ -5,8 +5,6 @@ import com.yanny.aci.api.NumberExpr;
 import com.yanny.aci.api.NumberFunction;
 import com.yanny.aci.api.NumberFunctions;
 import com.yanny.aci.api.NumberText;
-import com.yanny.aci.tooltip.TooltipNode;
-import com.yanny.ali.plugin.server.LootCount;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.resources.Identifier;
 import org.jetbrains.annotations.NotNull;
@@ -857,25 +855,6 @@ public final class NumberExprOptHelper {
         return transform(expr, e -> e.equals(target) ? replacement : e);
     }
 
-    @NotNull
-    public static LootCount withUsedConditions(NumberExpr value, List<TooltipNode> conditions) {
-        if (value instanceof NumberExpr.Cond cond) {
-            List<NumberExpr.Branch> origBranches = cond.branches();
-            ArrayList<TooltipNode> used = new ArrayList<>(origBranches.size());
-            ArrayList<NumberExpr.Branch> branches = new ArrayList<>(origBranches.size());
-            for (int i = 0; i < origBranches.size(); ++i) {
-                NumberExpr.Branch branch = origBranches.get(i);
-                int index = -1;
-                if (branch.condition() >= 0) {
-                    index = used.size();
-                    used.add(conditions.get(branch.condition()));
-                }
-                branches.add(new NumberExpr.Branch(index, dropConditionsFast(branch.value())));
-            }
-            return new LootCount(NumberExpr.cond(branches, dropConditionsFast(cond.otherwise())), used);
-        }
-        return new LootCount(dropConditionsFast(value), Collections.emptyList());
-    }
 
     @NotNull
     public static NumberExpr dropConditionsFast(NumberExpr expr) {

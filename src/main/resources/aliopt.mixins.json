@@ -23,6 +23,7 @@
     "accessor.NestedLootTableAccessor",
     "accessor.TagEntryAccessor",
     "accessor.TooltipBuilderAccessor",
+    "accessor.NumberDistributionInvoker",
     "accessor.TooltipNodeInvoker",
     "MixinAbstractServer",
     "MixinAliServerRegistry",
@@ -44,6 +45,7 @@
     "MixinMissingTooltipUtils",
     "MixinNeoForgePlugin",
     "MixinNetworkUtils",
+    "MixinNodeCommon",
     "MixinNodeUtils",
     "MixinNumberDistribution",
     "MixinNumberEvaluator",
@@ -56,7 +58,11 @@
     "MixinTooltipBuilder",
     "MixinTooltipNode",
     "MixinTooltipNodePalette",
-    "MixinTooltipUtils"
+    "MixinTooltipUtils",
+    "legacy.MixinLegacyRegistry",
+    "v3.MixinModelRegistry",
+    "v3.MixinRegistryEntryList",
+    "v3.MixinLootModels"
   ],
   "client": [
     "client.MixinAbstractScrollWidget",

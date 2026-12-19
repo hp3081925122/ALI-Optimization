@@ -33,7 +33,7 @@ import java.util.RandomAccess;
 
 /**
  * 优化 JEI 战利品配方基类（既有索引期优化 + C6 真实界面打开优化）：
- * 1. 进存档索引期跳过 RENDER_ONLY 控件树布局并合并不可见输入/输出槽位。
+ * 1. 进存档索引期直接遍历原生节点，并保留渲染、输入和输出角色。
  * 2. 真实打开界面时：将 LinkedList 槽位列表转为随机访问 ArrayList（消除 O(N^2) slotParams.get(i)）。
  * 3. setRecipe 构建的 Layout 暂存并交接给紧随其后的 createRecipeExtras 复用，消除双次控件树构建。
  * 4. createRecipeExtras 预建槽位名哈希表替代循环内线性 findSlotByName（消除第二处 O(N^2)）。
@@ -61,16 +61,7 @@ public abstract class MixinJeiBaseLoot<T extends IType, V> {
             cancellable = true
     )
     private void aliopt$fastSetRecipeHead(IRecipeLayoutBuilder builder, RecipeHolder<T> recipe, IFocusGroup focuses, CallbackInfo ci) {
-        if (AlioptConfig.enableJeiIndexingOpt() && JeiIndexingHelper.ignoresRenderOnly(builder)) {
-            T type = recipe.type();
-            List<ItemStack> inputs = type.inputs();
-            if (!inputs.isEmpty()) {
-                builder.addInvisibleIngredients(RecipeIngredientRole.INPUT).addItemStacks(inputs);
-            }
-            List<ItemStack> outputs = type.outputs();
-            if (!outputs.isEmpty()) {
-                builder.addInvisibleIngredients(RecipeIngredientRole.OUTPUT).addItemStacks(outputs);
-            }
+        if (AlioptConfig.enableJeiIndexingOpt() && JeiIndexingHelper.tryIndex(builder, recipe.type())) {
             ci.cancel();
             return;
         }

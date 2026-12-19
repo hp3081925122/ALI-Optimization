@@ -39,6 +39,16 @@ public final class AlioptMixinPlugin implements IMixinConfigPlugin {
 
     @Override
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
+        if (!AliGeneration.SUPPORTED) {
+            return false;
+        }
+        if (mixinClassName.contains(".v3.")) {
+            return AliGeneration.MODERN;
+        }
+        if (mixinClassName.contains(".legacy.") || mixinClassName.endsWith(".MixinNodeUtils")
+                || mixinClassName.endsWith(".MixinEntityLootCategory") || mixinClassName.endsWith(".MixinBlockLootCategory")) {
+            return !AliGeneration.MODERN;
+        }
         if (mixinClassName.contains(".jei.")) {
             return this.jeiLoaded;
         }

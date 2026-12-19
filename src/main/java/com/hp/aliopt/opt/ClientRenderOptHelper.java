@@ -19,9 +19,6 @@ import net.minecraft.world.entity.EntityType;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-import java.math.RoundingMode;
-import java.text.DecimalFormat;
-import java.text.DecimalFormatSymbols;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -44,9 +41,6 @@ public final class ClientRenderOptHelper {
     private static final int MAX_TRADER_HEADER_CACHE = 128;
     private static final int MAX_ENTITY_NAME_CACHE = 512;
     private static final int MAX_VIEWPORT_DEPTH = 16;
-
-    /** C1: ThreadLocal 复用 DecimalFormat，避免逐帧逐数字创建格式化器 */
-    private static final ThreadLocal<CachedDecimalFormat> DECIMAL_FORMAT = new ThreadLocal<>();
 
     /** C1: NumberOptions.client 缓存 */
     private static String cachedLangCode;
@@ -108,6 +102,10 @@ public final class ClientRenderOptHelper {
                 }
             };
 
+    private static Font dotsFont;
+    private static Language dotsLanguage;
+    private static int dotsWidth;
+
     private ClientRenderOptHelper() {
     }
 
@@ -124,6 +122,8 @@ public final class ClientRenderOptHelper {
         ENTITY_NAME_ADV_CACHE.clear();
         viewportDepth = 0;
         lastLanguage = null;
+        dotsFont = null;
+        dotsLanguage = null;
     }
 
     private static void checkLanguageEpoch() {
@@ -143,28 +143,7 @@ public final class ClientRenderOptHelper {
 
     @NotNull
     public static String formatNumber(double value, Locale locale) {
-        if (Double.isInfinite(value)) {
-            return value > 0.0 ? "\u221e" : "\u2212\u221e";
-        }
-        DecimalFormat format;
-        if (AlioptConfig.enableClientRenderOpt()) {
-            CachedDecimalFormat holder = DECIMAL_FORMAT.get();
-            if (holder == null || !Objects.equals(holder.locale, locale)) {
-                DecimalFormat df = new DecimalFormat("0.##", DecimalFormatSymbols.getInstance(locale));
-                df.setRoundingMode(RoundingMode.HALF_UP);
-                holder = new CachedDecimalFormat(locale, df);
-                DECIMAL_FORMAT.set(holder);
-            }
-            format = holder.format;
-        } else {
-            format = new DecimalFormat("0.##", DecimalFormatSymbols.getInstance(locale));
-            format.setRoundingMode(RoundingMode.HALF_UP);
-        }
-        String text = format.format(value);
-        if (text.equals("-0")) {
-            return "0";
-        }
-        return text.startsWith("-") ? "\u2212" + text.substring(1) : text;
+        return LootNumberFormat.format(value, locale, AlioptConfig.enableClientRenderOpt());
     }
 
     @NotNull
@@ -395,25 +374,20 @@ public final class ClientRenderOptHelper {
      * 并使用 Font.plainSubstrByWidth 线性截断，避免逐字符 substring 测量与短宽字符越界异常。
      */
     @NotNull
-    public static Component ellipsisFast(String textKey, String fallback, int maxWidth, int dotsWidth) {
+    public static Component ellipsisFast(String textKey, String fallback, int maxWidth) {
         Font font = Minecraft.getInstance().font;
         Language lang = Language.getInstance();
         String resolved = lang.has(textKey) ? lang.getOrDefault(textKey) : getFallbackTextFast(fallback);
         if (font.width(resolved) > maxWidth) {
+            if (dotsFont != font || dotsLanguage != lang) {
+                dotsWidth = font.width("...");
+                dotsFont = font;
+                dotsLanguage = lang;
+            }
             int avail = Math.max(0, maxWidth - dotsWidth);
             return Component.literal(font.plainSubstrByWidth(resolved, avail) + "...");
         }
         return Component.literal(resolved);
-    }
-
-    private static final class CachedDecimalFormat {
-        final Locale locale;
-        final DecimalFormat format;
-
-        CachedDecimalFormat(Locale locale, DecimalFormat format) {
-            this.locale = locale;
-            this.format = format;
-        }
     }
 
     private static final class TooltipLinesKey {

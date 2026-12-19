@@ -15,7 +15,6 @@ import mezz.jei.api.recipe.IFocusGroup;
 import mezz.jei.api.recipe.RecipeIngredientRole;
 import net.minecraft.core.Holder;
 import net.minecraft.world.item.Item;
-import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.Block;
 import org.jetbrains.annotations.Nullable;
 import org.spongepowered.asm.mixin.Mixin;
@@ -47,17 +46,9 @@ public abstract class MixinJeiTradeLoot {
             cancellable = true
     )
     private void aliopt$fastIndexTradeSetRecipe(IRecipeLayoutBuilder builder, RecipeHolder<TradeLootType> recipe, IFocusGroup focuses, CallbackInfo ci) {
-        if (!AlioptConfig.enableJeiIndexingOpt() || !JeiIndexingHelper.ignoresRenderOnly(builder)) {
-            return;
-        }
         TradeLootType trade = recipe.type();
-        List<ItemStack> inputs = trade.inputs();
-        if (!inputs.isEmpty()) {
-            builder.addInvisibleIngredients(RecipeIngredientRole.INPUT).addItemStacks(inputs);
-        }
-        List<ItemStack> outputs = trade.outputs();
-        if (!outputs.isEmpty()) {
-            builder.addInvisibleIngredients(RecipeIngredientRole.OUTPUT).addItemStacks(outputs);
+        if (!AlioptConfig.enableJeiIndexingOpt() || !JeiIndexingHelper.tryIndex(builder, trade)) {
+            return;
         }
         Item spawnEgg = Services.getPlatform().getSpawnEggItem(trade.entityType()).map(Holder::value).orElse(null);
         if (spawnEgg != null) {

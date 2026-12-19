@@ -2,7 +2,6 @@ package com.hp.aliopt.mixin;
 
 import com.hp.aliopt.config.AlioptConfig;
 import com.hp.aliopt.opt.GlmOptimizationEngine;
-import com.yanny.ali.api.IOperation;
 import com.yanny.ali.api.IServerUtils;
 import com.yanny.ali.plugin.glm.GlobalLootModifierUtils;
 import com.yanny.ali.plugin.glm.IGlobalLootModifierWrapper;
@@ -30,7 +29,7 @@ public abstract class MixinGlobalLootModifierUtils {
             IServerUtils utils,
             @Nullable Object modifier,
             List<LootItemCondition> conditions,
-            BiFunction<LootPage, List<LootItemCondition>, List<IOperation>> operationSupplier,
+            BiFunction<LootPage, List<LootItemCondition>, List<?>> operationSupplier,
             CallbackInfoReturnable<IPageLootModifier> cir
     ) {
         GlmOptimizationEngine.recordModifierMeta(cir.getReturnValue(), modifier, conditions);

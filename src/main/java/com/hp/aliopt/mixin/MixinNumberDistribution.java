@@ -1,6 +1,7 @@
 package com.hp.aliopt.mixin;
 
 import com.hp.aliopt.config.AlioptConfig;
+import com.hp.aliopt.mixin.accessor.NumberDistributionInvoker;
 import com.yanny.aci.api.NumberDistribution;
 import com.yanny.aci.api.NumberMode;
 import org.jetbrains.annotations.Nullable;
@@ -50,12 +51,13 @@ public abstract class MixinNumberDistribution {
         if (!AlioptConfig.enableNumberExprOpt()) {
             return;
         }
-        if (this.density == null && this.atoms.size() == 1) {
+        // 单个取值也可能只有部分概率质量，此时平移会丢失权重。
+        if (this.density == null && this.atoms.size() == 1 && this.atoms.get(this.atoms.firstKey()) == 1.0) {
             cir.setReturnValue(other.affine(1.0, this.atoms.firstKey()));
             return;
         }
         MixinNumberDistribution otherMixin = (MixinNumberDistribution) (Object) other;
-        if (otherMixin.density == null && otherMixin.atoms.size() == 1) {
+        if (otherMixin.density == null && otherMixin.atoms.size() == 1 && otherMixin.atoms.get(otherMixin.atoms.firstKey()) == 1.0) {
             cir.setReturnValue(this.affine(1.0, otherMixin.atoms.firstKey()));
             return;
         }
@@ -77,6 +79,9 @@ public abstract class MixinNumberDistribution {
                     }
                 }
             }
+            if (this.density == null && otherMixin.density == null) {
+                cir.setReturnValue(NumberDistributionInvoker.aliopt$fromAtoms(probe, null));
+            }
         }
     }
 
@@ -86,13 +91,16 @@ public abstract class MixinNumberDistribution {
             return;
         }
         int totalAtomsUpper = 0;
+        boolean discrete = true;
         for (int i = 0; i < parts.size(); ++i) {
             NumberDistribution d = parts.get(i).distribution();
             if (d == null) {
                 cir.setReturnValue(null);
                 return;
             }
-            totalAtomsUpper += ((MixinNumberDistribution) (Object) d).atoms.size();
+            MixinNumberDistribution part = (MixinNumberDistribution) (Object) d;
+            totalAtomsUpper += part.atoms.size();
+            discrete &= part.density == null;
         }
         if (totalAtomsUpper > NumberDistribution.MAX_ATOMS) {
             TreeMap<Double, Double> probe = new TreeMap<>();
@@ -107,6 +115,9 @@ public abstract class MixinNumberDistribution {
                         return;
                     }
                 }
+            }
+            if (discrete) {
+                cir.setReturnValue(NumberDistributionInvoker.aliopt$fromAtoms(probe, null));
             }
         }
     }

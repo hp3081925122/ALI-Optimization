@@ -43,6 +43,26 @@ public final class TooltipSectionOptHelper {
 
     private static final ThreadLocal<PaletteState> STATE = new ThreadLocal<>();
 
+    @NotNull
+    public static LootCount withUsedConditions(NumberExpr value, List<TooltipNode> conditions) {
+        if (value instanceof NumberExpr.Cond cond) {
+            List<NumberExpr.Branch> origBranches = cond.branches();
+            ArrayList<TooltipNode> used = new ArrayList<>(origBranches.size());
+            ArrayList<NumberExpr.Branch> branches = new ArrayList<>(origBranches.size());
+            for (int i = 0; i < origBranches.size(); ++i) {
+                NumberExpr.Branch branch = origBranches.get(i);
+                int index = -1;
+                if (branch.condition() >= 0) {
+                    index = used.size();
+                    used.add(conditions.get(branch.condition()));
+                }
+                branches.add(new NumberExpr.Branch(index, NumberExprOptHelper.dropConditionsFast(branch.value())));
+            }
+            return new LootCount(NumberExpr.cond(branches, NumberExprOptHelper.dropConditionsFast(cond.otherwise())), used);
+        }
+        return new LootCount(NumberExprOptHelper.dropConditionsFast(value), Collections.emptyList());
+    }
+
     private TooltipSectionOptHelper() {
     }
 
