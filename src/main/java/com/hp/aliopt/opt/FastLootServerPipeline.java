@@ -1,6 +1,7 @@
 package com.hp.aliopt.opt;
 
 import com.google.common.base.Suppliers;
+import com.hp.aliopt.AliGeneration;
 import com.hp.aliopt.Aliopt;
 import com.hp.aliopt.config.AlioptConfig;
 import com.hp.aliopt.mixin.accessor.AbstractServerAccessor;
@@ -24,7 +25,6 @@ import com.yanny.ali.Utils;
 import com.yanny.ali.api.IDataNode;
 import com.yanny.ali.api.IItemNode;
 import com.yanny.ali.api.ILootModifier;
-import com.yanny.ali.api.IOperation;
 import com.yanny.ali.api.ListNode;
 import com.yanny.ali.configuration.AliConfig;
 import com.yanny.ali.configuration.BlockLootCategory;
@@ -124,39 +124,83 @@ public final class FastLootServerPipeline {
         return t;
     });
 
-    private static final AtomicLong GENERATION = new AtomicLong(0L);
-    private static final Object CHUNK_LOCK = new Object();
+    private static final AtomicLong GENERATION = new AtomicLong();
+    private static final Set<ServerPlayer> WAITING = Collections.newSetFromMap(new IdentityHashMap<>());
 
-    private static volatile @Nullable CompletableFuture<Void> currentBuildFuture;
-    private static volatile byte @Nullable [] localRawPayload;
-    private static volatile long localRawGeneration = -1L;
+    // 以下状态只由服务端主线程更新，后台只构建本轮的私有快照。
+    private static @Nullable CompletableFuture<Encoded> currentBuildFuture;
+    private static @Nullable Runnable pendingRead;
+    private static boolean pendingRegistration;
+    private static byte @Nullable [] localRawPayload;
+    private static @Nullable AbstractServer publishedServer;
 
     private FastLootServerPipeline() {
     }
 
-    /**
-     * 取消并等待正在执行的后台构建任务（在停服或 /reload 清理 AliServerRegistry 前必须调用）。
-     */
-    public static void cancelAndAwait() {
+    private record Encoded(byte @Nullable [] raw, List<LootDataChunkMessage> chunks) {
+    }
+
+    public static boolean isBuilding() {
+        return currentBuildFuture != null;
+    }
+
+    public static boolean handlesSync() {
+        return isBuilding() || localRawPayload != null;
+    }
+
+    // 上游会在同一个主线程任务中先重注册，再读表。合并连续重载，只执行最后一次。
+    public static boolean deferRegistryReload() {
+        if (!isBuilding()) {
+            return false;
+        }
         GENERATION.incrementAndGet();
+        pendingRegistration = true;
+        Aliopt.LOGGER.debug("[aliopt] Postponing registry reset until the previous loot build has exited");
+        return true;
+    }
+
+    public static boolean stop() {
+        GENERATION.incrementAndGet();
+        pendingRegistration = false;
+        pendingRead = null;
+        WAITING.clear();
         localRawPayload = null;
-        localRawGeneration = -1L;
-        CompletableFuture<Void> future = currentBuildFuture;
+        if (publishedServer != null) {
+            ((AbstractServerAccessor) (Object) publishedServer).aliopt$getChunks().clear();
+            publishedServer = null;
+        }
+        CompletableFuture<Encoded> future = currentBuildFuture;
+        currentBuildFuture = null;
         if (future != null && !future.isDone()) {
             try {
                 future.get(15L, TimeUnit.SECONDS);
-            } catch (Throwable e) {
-                Aliopt.LOGGER.warn("[aliopt] Interrupted or timed out while awaiting background loot worker: {}", e.getMessage());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (java.util.concurrent.ExecutionException e) {
+                Aliopt.LOGGER.warn("[aliopt] Loot build failed during shutdown", e.getCause());
+            } catch (java.util.concurrent.TimeoutException e) {
+                Aliopt.LOGGER.warn("[aliopt] Detaching the stopped server's busy loot registry");
+            }
+            if (!future.isDone()) {
+                // 不在工作线程仍使用注册表时清空它。该注册表不再用于新世界。
+                PluginManager.getInstance().serverRegistry = null;
+                return true;
             }
         }
-        currentBuildFuture = null;
+        return false;
     }
 
-    /**
-     * 替代 AbstractServer.readLootTables(LootDataManager) 的入口。
-     */
     public static void readLootTables(AbstractServer server, LootDataManager manager) {
-        cancelAndAwait();
+        if (isBuilding()) {
+            GENERATION.incrementAndGet();
+            pendingRead = () -> readLootTables(server, manager);
+            return;
+        }
+        startBuild(server, manager, null);
+    }
+
+    private static void startBuild(AbstractServer server, LootDataManager manager,
+                                   @Nullable Map<ResourceLocation, LootTable> recoveryTables) {
         long gen = GENERATION.incrementAndGet();
         AliServerRegistry serverRegistry = PluginManager.getInstance().serverRegistry;
         if (serverRegistry == null) {
@@ -165,88 +209,148 @@ public final class FastLootServerPipeline {
 
         long totalStart = System.currentTimeMillis();
         ALI_LOGGER.info("Started reading loot info");
-
         AliConfig config = PluginManager.getInstance().commonRegistry.getConfiguration();
         ServerLevel serverLevel = serverRegistry.getServerLevel();
         RegistryAccess registryAccess = serverLevel.registryAccess();
-        boolean isDedicated = serverLevel.getServer().isDedicatedServer();
+        MinecraftServer mcServer = serverLevel.getServer();
+        boolean isDedicated = mcServer.isDedicatedServer();
 
-        List<LootDataChunkMessage> chunks = ((AbstractServerAccessor) (Object) server).aliopt$getChunks();
-        synchronized (CHUNK_LOCK) {
-            chunks.clear();
+        // 资源重载会向同一管理器写入下一批附加表。只在主线程取出本批，后台不能再清它。
+        Map<ResourceLocation, LootTable> fakeTables = recoveryTables;
+        if (fakeTables == null) {
+            var source = server.getFakeLootDataManager();
+            fakeTables = new HashMap<>(source.getLootTables());
+            source.clearLootTables();
         }
-        localRawPayload = null;
-        localRawGeneration = -1L;
-
-        // ==================== 第一阶段：服务端主线程同步准备 ====================
         PhaseOneSnapshot snapshot;
         TooltipContext.setPalette(serverRegistry.getTooltipCache());
+        ParseOptHelper.beginTagCache();
         try {
-            snapshot = runServerThreadPhase(server, manager, serverRegistry, config, serverLevel, registryAccess, isDedicated, totalStart);
-        } catch (Throwable t) {
-            server.getFakeLootDataManager().clearLootTables();
+            snapshot = runServerThreadPhase(fakeTables, manager, serverRegistry, config, serverLevel, registryAccess, isDedicated, totalStart);
+        } catch (Throwable error) {
+            ParseOptHelper.clearServerCaches();
             serverRegistry.clearCaches();
-            TooltipContext.clearPalette();
-            throw t;
+            throw error;
         } finally {
+            ParseOptHelper.endTagCache();
+            LootApi.INSTANCE.clearParseCaches();
+            TooltipContext.clear();
             TooltipContext.clearPalette();
         }
-
-        long phase1Elapsed = System.currentTimeMillis() - totalStart;
+        boolean async = AlioptConfig.enableAsyncServerRead();
         if (AlioptConfig.enableDiagnosticTimingLog()) {
-            Aliopt.LOGGER.info(
-                    "[aliopt] Server phase1 (main thread) finished in {}ms (pages={}, trades={}, async={})",
-                    phase1Elapsed, snapshot.pages.size(), snapshot.tradeNodes.size(), AlioptConfig.enableAsyncServerRead()
-            );
+            Aliopt.LOGGER.info("[aliopt] Server phase1 (main thread) finished in {}ms (pages={}, trades={}, async={})",
+                    System.currentTimeMillis() - totalStart, snapshot.pages.size(), snapshot.tradeNodes.size(), async);
         }
 
-        // ==================== 第二阶段：纯数据计算（后台异步或同步直跑） ====================
-        if (AlioptConfig.enableAsyncServerRead()) {
-            CompletableFuture<Void> future = CompletableFuture.runAsync(
-                    () -> runWorkerPhase(server, serverRegistry, config, snapshot, gen),
-                    WORKER
-            );
-            currentBuildFuture = future;
-        } else {
-            runWorkerPhase(server, serverRegistry, config, snapshot, gen);
-        }
-    }
-
-    /**
-     * 替代 AbstractServer.syncLootTables(Player) 的入口。
-     */
-    public static void syncLootTables(AbstractServer server, Player player) {
-        if (!(player instanceof ServerPlayer serverPlayer)) {
-            return;
-        }
-        long gen = GENERATION.get();
-        CompletableFuture<Void> pending = currentBuildFuture;
-        if (pending != null && !pending.isDone()) {
-            MinecraftServer mcServer = serverPlayer.server;
-            if (AlioptConfig.enableDiagnosticTimingLog()) {
-                Aliopt.LOGGER.info("[aliopt] Loot build still in progress when {} requested sync, deferring send without blocking server thread", serverPlayer.getScoreboardName());
+        if (!async) {
+            Encoded result = runWorkerPhase(serverRegistry, config, snapshot, gen);
+            if (result != null && !isCancelled(gen)) {
+                publish(server, result);
             }
-            pending.whenCompleteAsync((ignored, err) -> {
-                if (err != null) {
-                    Aliopt.LOGGER.warn("[aliopt] Background loot build failed before sync: {}", err.getMessage(), err);
-                    return;
-                }
-                if (gen != GENERATION.get() || serverPlayer.hasDisconnected()) {
-                    return;
-                }
-                deliverToPlayer(server, serverPlayer, gen);
-            }, mcServer);
             return;
         }
-        deliverToPlayer(server, serverPlayer, gen);
+
+        CompletableFuture<Encoded> future = CompletableFuture.supplyAsync(
+                () -> runWorkerPhase(serverRegistry, config, snapshot, gen), WORKER);
+        currentBuildFuture = future;
+        future.whenCompleteAsync((result, error) -> {
+            if (currentBuildFuture != future || PluginManager.getInstance().serverRegistry != serverRegistry) {
+                return;
+            }
+            currentBuildFuture = null;
+            Runnable next = pendingRead;
+            pendingRead = null;
+            boolean register = pendingRegistration;
+            pendingRegistration = false;
+            try {
+                if (register) {
+                    PluginManager.getInstance().reloadServer();
+                }
+                if (next != null) {
+                    next.run();
+                    return;
+                }
+                if (isCancelled(gen)) {
+                    return;
+                }
+                if (error == null && result != null) {
+                    publish(server, result);
+                    return;
+                }
+                if (recoveryTables == null) {
+                    Aliopt.LOGGER.warn("[aliopt] Loot build {} failed, rebuilding the snapshot once", gen, error);
+                    PluginManager.getInstance().reloadServer();
+                    startBuild(server, manager, snapshot.fakeLootTables);
+                    return;
+                }
+                handleFailure(server, error);
+            } catch (Throwable failure) {
+                handleFailure(server, failure);
+            }
+        }, mcServer);
     }
 
-    private static void deliverToPlayer(AbstractServer server, ServerPlayer serverPlayer, long gen) {
+    private static void handleFailure(AbstractServer server, @Nullable Throwable failure) {
+        Aliopt.LOGGER.error("[aliopt] Loot build failed after recovery", failure);
+        if (publishedServer != server) {
+            // 首次构建也失败时发送协议规定的三个空集合，零分片会使 ACI 以接收不完整结束。
+            ByteBuf empty = Unpooled.buffer(9);
+            empty.writeByte(0).writeInt(0).writeInt(0);
+            ArrayList<LootDataChunkMessage> chunks = new ArrayList<>(1);
+            FastCompressionUtils.compressAndStoreData("ali", empty, (i, data) -> chunks.add(new LootDataChunkMessage(i, data)));
+            publish(server, new Encoded(null, chunks));
+        } else {
+            Aliopt.LOGGER.warn("[aliopt] Keeping the last complete loot snapshot for this server");
+            notifyWaiting(server);
+        }
+    }
+
+    private static void publish(AbstractServer server, Encoded result) {
+        List<LootDataChunkMessage> chunks = ((AbstractServerAccessor) (Object) server).aliopt$getChunks();
+        chunks.clear();
+        chunks.addAll(result.chunks);
+        localRawPayload = result.raw;
+        publishedServer = server;
+        if (AlioptConfig.enableDiagnosticTimingLog()) {
+            Aliopt.LOGGER.info("[aliopt] Published loot snapshot (chunks={}, local={}, waiting={})",
+                    chunks.size(), localRawPayload != null, WAITING.size());
+        }
+        notifyWaiting(server);
+    }
+
+    private static void notifyWaiting(AbstractServer server) {
+        if (WAITING.isEmpty()) {
+            return;
+        }
+        List<ServerPlayer> recipients = List.copyOf(WAITING);
+        WAITING.clear();
+        for (ServerPlayer player : recipients) {
+            if (!player.hasDisconnected()) {
+                try {
+                    deliverToPlayer(server, player);
+                } catch (Throwable failure) {
+                    ALI_LOGGER.warn("Failed to sync deferred loot data to {}", player.getScoreboardName(), failure);
+                }
+            }
+        }
+    }
+
+    public static void syncLootTables(AbstractServer server, Player player) {
+        if (player instanceof ServerPlayer serverPlayer && !serverPlayer.hasDisconnected()) {
+            if (isBuilding()) {
+                WAITING.add(serverPlayer);
+            } else {
+                deliverToPlayer(server, serverPlayer);
+            }
+        }
+    }
+
+    private static void deliverToPlayer(AbstractServer server, ServerPlayer serverPlayer) {
         // 单人内置服务端本地内存连接：直接将未压缩原始数据写入本地 AliClientRegistry，零分片零压缩
         byte[] raw = localRawPayload;
         if (AlioptConfig.enableFastLocalSync()
                 && raw != null
-                && localRawGeneration == gen
                 && serverPlayer.connection.connection.isMemoryConnection()) {
             if (LocalSyncBridge.tryDeliverToLocalClient(raw)) {
                 ALI_LOGGER.info("Started syncing loot info to {}", serverPlayer.getScoreboardName());
@@ -261,14 +365,12 @@ public final class FastLootServerPipeline {
         // 远程/局域网玩家或回退路径：按需惰性压缩为标准 GZIP 分片后按原版 ALI 协议发送
         AbstractServerAccessor accessor = (AbstractServerAccessor) (Object) server;
         List<LootDataChunkMessage> chunks = accessor.aliopt$getChunks();
-        List<LootDataChunkMessage> chunksSnapshot;
-        synchronized (CHUNK_LOCK) {
-            if (chunks.isEmpty() && raw != null && localRawGeneration == gen) {
-                FastCompressionUtils.compressLocalRawToChunks("ali", raw, (i, data) -> chunks.add(new LootDataChunkMessage(i, data)));
-            }
-            chunksSnapshot = List.copyOf(chunks);
+        if (chunks.isEmpty() && raw != null) {
+            ArrayList<LootDataChunkMessage> remote = new ArrayList<>();
+            FastCompressionUtils.compressLocalRawToChunks("ali", raw, (i, data) -> remote.add(new LootDataChunkMessage(i, data)));
+            chunks.addAll(remote);
         }
-
+        List<LootDataChunkMessage> chunksSnapshot = List.copyOf(chunks);
         ALI_LOGGER.info("Started syncing loot info to {}", serverPlayer.getScoreboardName());
         accessor.aliopt$sendStartMessage(serverPlayer, new StartMessage(chunksSnapshot.size()));
         for (LootDataChunkMessage message : chunksSnapshot) {
@@ -283,7 +385,7 @@ public final class FastLootServerPipeline {
     }
 
     private static PhaseOneSnapshot runServerThreadPhase(
-            AbstractServer server,
+            Map<ResourceLocation, LootTable> fakeLootTables,
             LootDataManager manager,
             AliServerRegistry serverRegistry,
             AliConfig config,
@@ -294,7 +396,6 @@ public final class FastLootServerPipeline {
     ) {
         Map<ResourceLocation, LootTable> lootTables = collectLootTables(manager);
         HashMap<ResourceLocation, LootTable> unprocessedLootTables = new HashMap<>(lootTables);
-        HashMap<ResourceLocation, LootTable> fakeLootTables = new HashMap<>(server.getFakeLootDataManager().getLootTables());
 
         List<ILootModifier<?>> lootModifiers = serverRegistry.getLootModifiers();
         List<IPageLootModifier> pageLootModifiers = serverRegistry.getPageLootModifiers();
@@ -316,7 +417,8 @@ public final class FastLootServerPipeline {
         }
 
         lootTables.forEach(serverRegistry::addLootTable);
-        Set<ResourceLocation> referencedLootTables = collectReferencedLootTables(serverRegistry, lootTables, fakeLootTables);
+        LootApi.Tables tables = LootApi.INSTANCE.tables(serverRegistry);
+        Set<ResourceLocation> referencedLootTables = tables.references(lootTables, fakeLootTables);
 
         boolean offloadLegacy = AlioptConfig.enableLegacyModifierOpt() && !lootModifiers.isEmpty();
         LegacyLootModifierIndex.EntityIndex entityIndex = offloadLegacy
@@ -343,6 +445,7 @@ public final class FastLootServerPipeline {
         HashMap<ResourceLocation, IDataNode> tradeNodes = new HashMap<>(processTrades(serverRegistry, config));
 
         return new PhaseOneSnapshot(
+                tables,
                 pages,
                 fakeLootTables,
                 lootModifiers,
@@ -360,8 +463,7 @@ public final class FastLootServerPipeline {
         );
     }
 
-    private static void runWorkerPhase(
-            AbstractServer server,
+    private static @Nullable Encoded runWorkerPhase(
             AliServerRegistry serverRegistry,
             AliConfig config,
             PhaseOneSnapshot snap,
@@ -370,9 +472,10 @@ public final class FastLootServerPipeline {
         TooltipContext.setPalette(serverRegistry.getTooltipCache());
         ParseOptHelper.beginTagCache();
         GlmOptimizationEngine.FastPageProbe fastProbe = null;
+        ByteBuf rawBuf = null;
         try {
             if (isCancelled(gen)) {
-                return;
+                return null;
             }
 
             SpawnInfo spawnInfo = null;
@@ -391,7 +494,7 @@ public final class FastLootServerPipeline {
             }
 
             if (isCancelled(gen)) {
-                return;
+                return null;
             }
 
             Set<Object> attachedLootModifiers = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -437,7 +540,7 @@ public final class FastLootServerPipeline {
             }
 
             if (isCancelled(gen)) {
-                return;
+                return null;
             }
 
             if (snap.offloadLegacy) {
@@ -449,7 +552,7 @@ public final class FastLootServerPipeline {
                 long legacyMatchStart = System.currentTimeMillis();
                 resolveLegacyModifiers(snap.pages, blockIndex, tableIndex, snap.unboundedLootModifiers, gen);
                 if (isCancelled(gen)) {
-                    return;
+                    return null;
                 }
                 long legacyMatchMs = System.currentTimeMillis() - legacyMatchStart;
                 if (AlioptConfig.enableDiagnosticTimingLog()) {
@@ -468,18 +571,18 @@ public final class FastLootServerPipeline {
             long evaluationStart = System.currentTimeMillis();
             Set<IPageLootModifier> boundLootModifiers = evaluatePages(config, snap.pages, eagerLootModifiers, eagerIndex, gen);
             if (isCancelled(gen)) {
-                return;
+                return null;
             }
             ALI_LOGGER.info("Evaluating {} global loot modifiers against {} pages took {}ms",
                     eagerLootModifiers.size(), snap.pages.size(), System.currentTimeMillis() - evaluationStart);
 
             long buildStart = System.currentTimeMillis();
             Map<ResourceLocation, IDataNode> lootNodes = buildPages(
-                    serverRegistry, config, spawnInfo, snap.pages, snap.fakeLootTables,
+                    serverRegistry, config, spawnInfo, snap.tables, snap.pages, snap.fakeLootTables,
                     pageLootModifiers, lazyLootModifiers, lazyIndex, boundLootModifiers, attachedLootModifiers, gen
             );
             if (isCancelled(gen)) {
-                return;
+                return null;
             }
             ALI_LOGGER.info("Building {} pages took {}ms", snap.pages.size(), System.currentTimeMillis() - buildStart);
 
@@ -494,7 +597,7 @@ public final class FastLootServerPipeline {
             }
 
             if (isCancelled(gen)) {
-                return;
+                return null;
             }
 
             ALI_LOGGER.info("Processing {} loot tables, {} fake loot tables and {} trades took {}ms",
@@ -502,7 +605,7 @@ public final class FastLootServerPipeline {
 
             long encodeStart = System.currentTimeMillis();
             boolean diagEncode = AlioptConfig.enableDiagnosticTimingLog();
-            ByteBuf rawBuf = Unpooled.buffer(2 * 1024 * 1024);
+            rawBuf = Unpooled.buffer(2 * 1024 * 1024);
             FriendlyByteBuf buf = new FriendlyByteBuf(rawBuf);
             long enc0 = diagEncode ? System.nanoTime() : 0L;
             serverRegistry.getTooltipCache().encode(serverRegistry, buf);
@@ -524,49 +627,47 @@ public final class FastLootServerPipeline {
             }
 
             if (isCancelled(gen)) {
-                rawBuf.release();
-                return;
+                return null;
             }
 
             long compressStart = System.currentTimeMillis();
+            Encoded output;
             if (!snap.isDedicated && AlioptConfig.enableFastLocalSync()) {
                 byte[] packed = FastCompressionUtils.packLocalRawPayload(rawBuf);
-                localRawPayload = packed;
-                localRawGeneration = gen;
+                output = new Encoded(packed, List.of());
                 if (AlioptConfig.enableDiagnosticTimingLog()) {
                     Aliopt.LOGGER.info("[aliopt] Encoded in {}ms, packed local raw payload ({} bytes) in {}ms (skipped GZIP for singleplayer)",
                             encodeElapsed, packed.length, System.currentTimeMillis() - compressStart);
                 }
             } else {
-                List<LootDataChunkMessage> chunks = ((AbstractServerAccessor) (Object) server).aliopt$getChunks();
                 ArrayList<LootDataChunkMessage> builtChunks = new ArrayList<>();
                 if (AlioptConfig.enableFastCompression()) {
                     FastCompressionUtils.compressAndStoreData("ali", rawBuf, (i, data) -> builtChunks.add(new LootDataChunkMessage(i, data)));
                 } else {
                     NetworkUtils.compressAndStoreData("ali", rawBuf, (i, data) -> builtChunks.add(new LootDataChunkMessage(i, data)));
                 }
-                synchronized (CHUNK_LOCK) {
-                    if (!isCancelled(gen)) {
-                        chunks.clear();
-                        chunks.addAll(builtChunks);
-                    }
-                }
+                output = new Encoded(null, builtChunks);
                 if (AlioptConfig.enableDiagnosticTimingLog()) {
                     Aliopt.LOGGER.info("[aliopt] Encoded in {}ms, compressed in {}ms", encodeElapsed, System.currentTimeMillis() - compressStart);
                 }
             }
 
             serverRegistry.printRuntimeInfo(config.logMoreStatistics);
-        } catch (Throwable t) {
-            Aliopt.LOGGER.error("[aliopt] Unexpected error in loot worker: {}", t.getMessage(), t);
+            return output;
         } finally {
+            if (rawBuf != null && rawBuf.refCnt() > 0) {
+                rawBuf.release();
+            }
             if (fastProbe != null) {
                 GlmOptimizationEngine.unbindProbe();
             }
             ParseOptHelper.clearServerCaches();
-            server.getFakeLootDataManager().clearLootTables();
-            serverRegistry.clearCaches();
-            TooltipContext.clearPalette();
+            try {
+                serverRegistry.clearCaches();
+            } finally {
+                TooltipContext.clear();
+                TooltipContext.clearPalette();
+            }
         }
     }
 
@@ -893,6 +994,7 @@ public final class FastLootServerPipeline {
             AliServerRegistry serverRegistry,
             AliConfig config,
             @Nullable SpawnInfo spawnInfo,
+            LootApi.Tables tables,
             List<PendingPage> pages,
             Map<ResourceLocation, LootTable> fakeLootTables,
             List<IPageLootModifier> pageLootModifiers,
@@ -934,7 +1036,7 @@ public final class FastLootServerPipeline {
             try {
                 boolean preferPlainNode = pending.lootTable != null
                         && (pending.kind != PageKind.BLOCK || !hideDefaultBlockLoot);
-                PageTable table = new PageTable(serverRegistry, pending.lootTable, location, fakeLootTables, plainNodeNsBox, preferPlainNode);
+                PageTable table = new PageTable(tables, serverRegistry, pending.lootTable, location, fakeLootTables, plainNodeNsBox, preferPlainNode);
                 long t0 = diag ? System.nanoTime() : 0L;
                 List<Candidate> lootModifiers = filterByItems(getCandidates(pending, boundLootModifiers), table, attachedLootModifiers);
                 if (diag) {
@@ -1128,7 +1230,7 @@ public final class FastLootServerPipeline {
                     lazyCandidates = new ArrayList<>(4);
                 }
                 long tOps = statsOut != null ? System.nanoTime() : 0L;
-                addCandidate(lazyCandidates, modifier, () -> modifier.getOperations(pending.page, match), false);
+                addCandidate(lazyCandidates, modifier, () -> LootApi.INSTANCE.operations(modifier, pending.page, match), false);
                 if (statsOut != null) {
                     statsOut[3] += System.nanoTime() - tOps;
                 }
@@ -1157,7 +1259,7 @@ public final class FastLootServerPipeline {
                     lazyCandidates = new ArrayList<>(4);
                 }
                 long tOps = statsOut != null ? System.nanoTime() : 0L;
-                addCandidate(lazyCandidates, modifier, () -> modifier.getOperations(pending.page, match), false);
+                addCandidate(lazyCandidates, modifier, () -> LootApi.INSTANCE.operations(modifier, pending.page, match), false);
                 if (statsOut != null) {
                     statsOut[3] += System.nanoTime() - tOps;
                 }
@@ -1325,9 +1427,9 @@ public final class FastLootServerPipeline {
 
     private static boolean noneAddsItems(List<Candidate> candidates) {
         for (int i = 0; i < candidates.size(); ++i) {
-            List<IOperation> ops = candidates.get(i).operations;
+            List<?> ops = candidates.get(i).operations;
             for (int j = 0; j < ops.size(); ++j) {
-                if (ops.get(j) instanceof IOperation.AddOperation add && hasAnyItems(add.node())) {
+                if (LootApi.INSTANCE.addsItems(ops.get(j))) {
                     return false;
                 }
             }
@@ -1335,7 +1437,7 @@ public final class FastLootServerPipeline {
         return true;
     }
 
-    private static boolean hasAnyItems(IDataNode node) {
+    static boolean hasAnyItems(IDataNode node) {
         if (node instanceof ListNode listNode) {
             for (IDataNode child : listNode.nodes()) {
                 if (hasAnyItems(child)) {
@@ -1352,11 +1454,11 @@ public final class FastLootServerPipeline {
 
     @Nullable
     private static IDataNode parseNode(AliServerRegistry serverRegistry, List<Candidate> lootModifiers, PageTable table) {
-        List<IOperation> operations;
+        List<?> operations;
         if (lootModifiers.isEmpty()) {
             operations = Collections.emptyList();
         } else {
-            ArrayList<IOperation> flat = new ArrayList<>();
+            ArrayList<Object> flat = new ArrayList<>();
             for (int i = 0; i < lootModifiers.size(); ++i) {
                 flat.addAll(lootModifiers.get(i).operations);
             }
@@ -1364,16 +1466,16 @@ public final class FastLootServerPipeline {
         }
         IDataNode node;
         if (table.lootTable != null) {
-            LootTableNode plainNode = table.getPlainNode();
-            if (!operations.isEmpty()) {
-                NodeUtils.processOperations(operations, plainNode);
+            if (operations.isEmpty()) {
+                node = table.getPlainNode();
+            } else {
+                node = table.tables.parse(table.lootTable, operations, table.plainNode);
             }
-            node = plainNode;
         } else if (!lootModifiers.isEmpty()) {
-            node = serverRegistry.parseTable(operations);
+            node = table.tables.parse(null, operations, null);
         } else {
             LootTable fakeLootTable = table.fakeLootTables.get(table.location);
-            return fakeLootTable != null ? serverRegistry.parseTable(Collections.emptyList(), fakeLootTable) : null;
+            return fakeLootTable != null ? table.tables.parse(fakeLootTable, List.of(), null) : null;
         }
         if (node instanceof LootTableNode lootTableNode) {
             for (IDataNode fakePool : table.getFakePools()) {
@@ -1576,22 +1678,22 @@ public final class FastLootServerPipeline {
         );
         for (int i = 0; i < pending.lootModifiers.size(); ++i) {
             ILootModifier<?> m = pending.lootModifiers.get(i);
-            addCandidate(candidates, m, m::getOperations, m.getType() == ILootModifier.IType.UNBOUNDED);
+            addCandidate(candidates, m, () -> LootApi.INSTANCE.operations(m), m.getType() == ILootModifier.IType.UNBOUNDED);
         }
         for (int i = 0; i < pending.boundLootModifiers.size(); ++i) {
             MatchedModifier mm = pending.boundLootModifiers.get(i);
-            addCandidate(candidates, mm.modifier, () -> mm.modifier.getOperations(pending.page, mm.match), false);
+            addCandidate(candidates, mm.modifier, () -> LootApi.INSTANCE.operations(mm.modifier, pending.page, mm.match), false);
         }
         for (int i = 0; i < pending.unknownLootModifiers.size(); ++i) {
             MatchedModifier mm = pending.unknownLootModifiers.get(i);
             if (!boundLootModifiers.contains(mm.modifier)) {
-                addCandidate(candidates, mm.modifier, () -> mm.modifier.getOperations(pending.page, mm.match), true);
+                addCandidate(candidates, mm.modifier, () -> LootApi.INSTANCE.operations(mm.modifier, pending.page, mm.match), true);
             }
         }
         return candidates;
     }
 
-    private static void addCandidate(List<Candidate> candidates, Object source, Supplier<List<IOperation>> operations, boolean unbounded) {
+    private static void addCandidate(List<Candidate> candidates, Object source, Supplier<List<?>> operations, boolean unbounded) {
         try {
             candidates.add(new Candidate(source, operations.get(), unbounded));
         } catch (Throwable e) {
@@ -1654,12 +1756,10 @@ public final class FastLootServerPipeline {
         if (c.unbounded) {
             return false;
         }
-        List<IOperation> ops = c.operations;
+        List<?> ops = c.operations;
         boolean checkLootJs = AlioptConfig.enableLegacyModifierOpt();
         for (int i = 0; i < ops.size(); ++i) {
-            IOperation op = ops.get(i);
-            if (op.predicate() == GlmOptimizationEngine.ALWAYS_TRUE_PREDICATE
-                    || (checkLootJs && LegacyLootModifierIndex.isLootJsAlwaysTrueAddOperation(c.source, op))) {
+            if (LootApi.INSTANCE.alwaysMatches(c.source, ops.get(i), checkLootJs)) {
                 return true;
             }
         }
@@ -1670,7 +1770,7 @@ public final class FastLootServerPipeline {
         if (items.isEmpty()) {
             return !candidate.unbounded;
         }
-        List<IOperation> ops = candidate.operations;
+        List<?> ops = candidate.operations;
         if (ops.isEmpty()) {
             return false;
         }
@@ -1678,7 +1778,7 @@ public final class FastLootServerPipeline {
             for (int i = 0; i < items.size(); ++i) {
                 ItemStack stack = items.get(i);
                 for (int j = 0; j < ops.size(); ++j) {
-                    if (ops.get(j).predicate().test(stack)) {
+                    if (LootApi.INSTANCE.matches(ops.get(j), stack)) {
                         return true;
                     }
                 }
@@ -1908,54 +2008,10 @@ public final class FastLootServerPipeline {
     }
 
     @NotNull
-    private static Set<ResourceLocation> collectReferencedLootTables(
-            AliServerRegistry serverRegistry,
-            Map<ResourceLocation, LootTable> lootTables,
-            Map<ResourceLocation, LootTable> fakeLootTables
-    ) {
-        HashSet<ResourceLocation> referenced = new HashSet<>(serverRegistry.getLootTableReferences());
-        for (LootTable lootTable : lootTables.values()) {
-            collectReferences(serverRegistry, lootTable, referenced);
-        }
-        for (LootTable lootTable : fakeLootTables.values()) {
-            collectReferences(serverRegistry, lootTable, referenced);
-        }
-        return referenced;
-    }
-
-    private static void collectReferences(AliServerRegistry serverRegistry, LootTable lootTable, Set<ResourceLocation> referenced) {
-        List<LootPool> pools = ((LootTableAccessor) (Object) lootTable).aliopt$getPools();
-        for (int i = 0; i < pools.size(); ++i) {
-            collectReferences(serverRegistry, ((LootPoolAccessor) (Object) pools.get(i)).aliopt$getEntries(), referenced);
-        }
-    }
-
-    private static void collectReferences(AliServerRegistry serverRegistry, LootPoolEntryContainer[] entries, Set<ResourceLocation> referenced) {
-        for (int i = 0; i < entries.length; ++i) {
-            collectReferencesSingle(serverRegistry, entries[i], referenced);
-        }
-    }
-
-    private static void collectReferencesList(AliServerRegistry serverRegistry, List<LootPoolEntryContainer> entries, Set<ResourceLocation> referenced) {
-        for (int i = 0; i < entries.size(); ++i) {
-            collectReferencesSingle(serverRegistry, entries.get(i), referenced);
-        }
-    }
-
-    private static void collectReferencesSingle(AliServerRegistry serverRegistry, LootPoolEntryContainer entry, Set<ResourceLocation> referenced) {
-        if (entry instanceof LootTableReference reference) {
-            referenced.add(((LootTableReferenceAccessor) (Object) reference).aliopt$getName());
-        }
-        List<LootPoolEntryContainer> children = serverRegistry.getEntryChildren(serverRegistry, entry);
-        if (!children.isEmpty()) {
-            collectReferencesList(serverRegistry, children, referenced);
-        }
-    }
-
-    private static List<IDataNode> getFakeLootPools(ResourceLocation location, AliServerRegistry serverRegistry, Map<ResourceLocation, LootTable> fakeLootTables) {
+    private static List<IDataNode> getFakeLootPools(ResourceLocation location, LootApi.Tables tables, Map<ResourceLocation, LootTable> fakeLootTables) {
         LootTable fakeLootTable = fakeLootTables.get(location);
         if (fakeLootTable != null) {
-            IDataNode fakeNode = serverRegistry.parseTable(Collections.emptyList(), fakeLootTable);
+            IDataNode fakeNode = tables.parse(fakeLootTable, List.of(), null);
             if (fakeNode instanceof LootTableNode fakeLootTableNode) {
                 return fakeLootTableNode.nodes();
             }
@@ -1972,10 +2028,11 @@ public final class FastLootServerPipeline {
     private record MatchedModifier(IPageLootModifier modifier, PageMatch match) {
     }
 
-    private record Candidate(Object source, List<IOperation> operations, boolean unbounded) {
+    private record Candidate(Object source, List<?> operations, boolean unbounded) {
     }
 
     private record PhaseOneSnapshot(
+            LootApi.Tables tables,
             List<PendingPage> pages,
             Map<ResourceLocation, LootTable> fakeLootTables,
             List<ILootModifier<?>> lootModifiers,
@@ -2018,6 +2075,7 @@ public final class FastLootServerPipeline {
     }
 
     private static final class PageTable {
+        private final LootApi.Tables tables;
         private final AliServerRegistry serverRegistry;
         @Nullable
         private final LootTable lootTable;
@@ -2032,7 +2090,8 @@ public final class FastLootServerPipeline {
         @Nullable
         private List<ItemStack> items;
 
-        private PageTable(AliServerRegistry serverRegistry, @Nullable LootTable lootTable, ResourceLocation location, Map<ResourceLocation, LootTable> fakeLootTables, long @Nullable [] plainNodeNsBox, boolean preferPlainNode) {
+        private PageTable(LootApi.Tables tables, AliServerRegistry serverRegistry, @Nullable LootTable lootTable, ResourceLocation location, Map<ResourceLocation, LootTable> fakeLootTables, long @Nullable [] plainNodeNsBox, boolean preferPlainNode) {
+            this.tables = tables;
             this.serverRegistry = serverRegistry;
             this.lootTable = lootTable;
             this.location = location;
@@ -2045,7 +2104,7 @@ public final class FastLootServerPipeline {
         private LootTableNode getPlainNode() {
             if (this.plainNode == null) {
                 long t = this.plainNodeNsBox != null ? System.nanoTime() : 0L;
-                this.plainNode = (LootTableNode) this.serverRegistry.parseTable(Collections.emptyList(), Objects.requireNonNull(this.lootTable));
+                this.plainNode = (LootTableNode) this.tables.parse(Objects.requireNonNull(this.lootTable), List.of(), null);
                 if (this.plainNodeNsBox != null) {
                     this.plainNodeNsBox[0] += System.nanoTime() - t;
                 }
@@ -2056,7 +2115,7 @@ public final class FastLootServerPipeline {
         @NotNull
         private List<IDataNode> getFakePools() {
             if (this.fakePools == null) {
-                this.fakePools = getFakeLootPools(this.location, this.serverRegistry, this.fakeLootTables);
+                this.fakePools = getFakeLootPools(this.location, this.tables, this.fakeLootTables);
             }
             return this.fakePools;
         }
@@ -2071,7 +2130,8 @@ public final class FastLootServerPipeline {
                             collectItemsInto(this.plainNode, collected);
                         } else if (this.preferPlainNode
                                 || !AlioptConfig.enablePageCollectionOpt()
-                                || !tryCollectSimpleTableItems(this.serverRegistry, this.lootTable, Collections.emptyList(), collected, null, 0)) {
+                                || !(AliGeneration.MODERN ? this.tables.collectItems(this.lootTable, collected)
+                                : tryCollectSimpleTableItems(this.serverRegistry, this.lootTable, Collections.emptyList(), collected, null, 0))) {
                             collected.clear();
                             collectItemsInto(this.getPlainNode(), collected);
                         }

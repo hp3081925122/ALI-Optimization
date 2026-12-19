@@ -38,6 +38,14 @@ base {
 
 java.toolchain.languageVersion = JavaLanguageVersion.of(17)
 
+// 两代前置分别编译，只在开发运行时切换实际加载的依赖。
+def aliGeneration = providers.gradleProperty('aliGeneration').orElse('3').get()
+if (!(aliGeneration in ['2', '3'])) throw new GradleException('aliGeneration 只能为 2 或 3')
+def ali2Libraries = ['curse.maven:advanced-core-info-1661923:9817090', 'curse.maven:advanced-loot-info-1205426:9817093']
+def ali3Libraries = ['curse.maven:advanced-core-info-1661923:10342109', 'curse.maven:advanced-loot-info-1205426:10342119']
+sourceSets { ali3 }
+configurations { ali3LibrariesClasspath }
+
 minecraft {
     mappings channel: project.mapping_channel, version: project.mapping_version
     copyIdeResources = true
@@ -54,6 +62,7 @@ minecraft {
             mods {
                 "${project.mod_id}" {
                     source sourceSets.main
+                    source sourceSets.ali3
                 }
             }
         }
@@ -88,9 +97,10 @@ dependencies {
     minecraft "net.minecraftforge:forge:${project.minecraft_version}-${project.forge_version}"
     annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
 
-    // 必选前置：Advanced Core Info 1.6.0 & Advanced Loot Info 2.6.0（1.20.1 Forge）
-    implementation fg.deobf("curse.maven:advanced-core-info-1661923:9817090")
-    implementation fg.deobf("curse.maven:advanced-loot-info-1205426:9817093")
+    // ForgeGradle 会将两个版本的反混淆依赖合并，只对实际启动的一组做运行时映射。
+    ali2Libraries.each { compileOnly(it) }
+    ali3Libraries.each { ali3LibrariesClasspath(it) }
+    (aliGeneration == '3' ? ali3Libraries : ali2Libraries).each { runtimeOnly(fg.deobf(it)) }
 
     // 编译期可选软依赖：JEI 15.x & EMI API（严禁写入 mods.toml，运行期由 AlioptMixinPlugin 动态判定）
     implementation fg.deobf("curse.maven:jei-238222:8778011")
@@ -125,7 +135,7 @@ tasks.named('jar', Jar).configure {
                 'Specification-Title': project.mod_id,
                 'Specification-Vendor': project.mod_authors,
                 'Specification-Version': '1',
-                'Implementation-Title': project.name,
+                'Implementation-Title': project.mod_name,
                 'Implementation-Version': project.jar.archiveVersion,
                 'Implementation-Vendor': project.mod_authors,
                 'MixinConfigs': 'aliopt.mixins.json'
@@ -163,3 +173,15 @@ publishing {
 tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
 }
+
+// 新版独有代码引用主源码的公共实现，编译时排除旧版同名类。
+sourceSets.ali3.compileClasspath = files(
+        tasks.named('compileJava').flatMap { it.destinationDirectory },
+        configurations.ali3LibrariesClasspath,
+        sourceSets.main.compileClasspath.filter { !it.name.startsWith('advanced-loot-info-') && !it.name.startsWith('advanced-core-info-') }
+)
+tasks.named('compileAli3Java', JavaCompile).configure {
+    options.compilerArgs += ['-proc:none']
+}
+tasks.named('classes').configure { dependsOn tasks.named('ali3Classes') }
+tasks.named('jar', Jar).configure { from sourceSets.ali3.output }

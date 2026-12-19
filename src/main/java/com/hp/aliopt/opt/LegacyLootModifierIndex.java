@@ -3,7 +3,6 @@ package com.hp.aliopt.opt;
 import com.hp.aliopt.Aliopt;
 import com.hp.aliopt.config.AlioptConfig;
 import com.yanny.ali.api.ILootModifier;
-import com.yanny.ali.api.IOperation;
 import net.minecraft.core.Holder;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
@@ -77,14 +76,13 @@ public final class LegacyLootModifierIndex {
      * 判断该操作是否为 1.20.1 ALI 内置 LootJS LootModifier 创建的恒真 AddOperation（itemStack -> true）。
      * 仅对无捕获字段且经探针验证的 LootModifier 合成 Lambda 生效，未知实现安全返回 false。
      */
-    public static boolean isLootJsAlwaysTrueAddOperation(Object source, IOperation op) {
-        if (!(op instanceof IOperation.AddOperation) || source == null) {
+    public static boolean isLootJsAlwaysTrueAddOperation(Object source, Predicate<ItemStack> pred) {
+        if (source == null) {
             return false;
         }
         if (!isLootJsBaseModifier(source.getClass())) {
             return false;
         }
-        Predicate<ItemStack> pred = op.predicate();
         if (pred == null) {
             return false;
         }

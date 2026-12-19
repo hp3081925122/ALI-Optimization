@@ -36,17 +36,12 @@ public final class LocalSyncBridge {
             if (clientRegistry == null) {
                 return false;
             }
-            CompletableFuture<byte[]> promise = ((CoreClientRegistryAccessor) (Object) clientRegistry)
-                    .aliopt$getActiveDataPromise()
-                    .get();
-            if (promise == null) {
-                return false;
+            // 与 ACI 的重置和接收入口使用同一把锁。竞争失败时保留普通分片交付。
+            synchronized (clientRegistry) {
+                CompletableFuture<byte[]> promise = ((CoreClientRegistryAccessor) (Object) clientRegistry)
+                        .aliopt$getActiveDataPromise().get();
+                return promise != null && promise.complete(taggedLocalRaw);
             }
-            if (!promise.isDone()) {
-                promise.complete(taggedLocalRaw);
-                return true;
-            }
-            return false;
         }
     }
 }

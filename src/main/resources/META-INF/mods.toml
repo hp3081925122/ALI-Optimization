@@ -26,13 +26,13 @@ side="BOTH"
 [[dependencies.${mod_id}]]
 modId="ali"
 mandatory=true
-versionRange="[0.0.1,)"
+versionRange="[2.6.0,)"
 ordering="AFTER"
 side="BOTH"
 
 [[dependencies.${mod_id}]]
 modId="aci"
 mandatory=true
-versionRange="[0.0.1,)"
+versionRange="[1.6.0,)"
 ordering="AFTER"
 side="BOTH"

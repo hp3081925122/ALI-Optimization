@@ -9,21 +9,21 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * 在服务端停服或 /reload 清理 AliServerRegistry 前，先安全取消并等待后台战利品构建线程退出。
+ * 在服务端停服或 /reload 清理 AliServerRegistry 前，避免与尚未退出的后台构建并发操作同一注册表。
  */
 @Mixin(value = CorePluginManager.class, remap = false)
 public abstract class MixinCorePluginManager {
-    @Inject(method = "reloadServer", at = @At("HEAD"))
+    @Inject(method = "reloadServer", at = @At("HEAD"), cancellable = true)
     private void aliopt$beforeReloadServer(CallbackInfo ci) {
-        if ((Object) this == PluginManager.getInstance()) {
-            FastLootServerPipeline.cancelAndAwait();
+        if ((Object) this == PluginManager.getInstance() && FastLootServerPipeline.deferRegistryReload()) {
+            ci.cancel();
         }
     }
 
-    @Inject(method = "deregisterServerEvent", at = @At("HEAD"))
+    @Inject(method = "deregisterServerEvent", at = @At("HEAD"), cancellable = true)
     private void aliopt$beforeDeregisterServer(CallbackInfo ci) {
-        if ((Object) this == PluginManager.getInstance()) {
-            FastLootServerPipeline.cancelAndAwait();
+        if ((Object) this == PluginManager.getInstance() && FastLootServerPipeline.stop()) {
+            ci.cancel();
         }
     }
 }

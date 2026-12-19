@@ -31,6 +31,7 @@
     "accessor.StatePropertiesPredicateAccessor",
     "accessor.TagEntryAccessor",
     "accessor.TooltipBuilderAccessor",
+    "accessor.NumberDistributionInvoker",
     "accessor.TooltipNodeInvoker",
     "MixinAbstractServer",
     "MixinAliServerRegistry",
@@ -51,6 +52,7 @@
     "MixinManagedRegistry",
     "MixinMissingTooltipUtils",
     "MixinNetworkUtils",
+    "MixinNodeCommon",
     "MixinNodeUtils",
     "MixinNumberDistribution",
     "MixinNumberEvaluator",
@@ -63,7 +65,11 @@
     "MixinTooltipBuilder",
     "MixinTooltipNode",
     "MixinTooltipNodePalette",
-    "MixinTooltipUtils"
+    "MixinTooltipUtils",
+    "legacy.MixinLegacyRegistry",
+    "v3.MixinModelRegistry",
+    "v3.MixinRegistryEntryList",
+    "v3.MixinLootModels"
   ],
   "client": [
     "client.MixinAbstractScrollWidget",
@@ -80,6 +86,7 @@
     "client.MixinScrollableTooltip",
     "client.emi.MixinEmiBaseLoot",
     "client.emi.MixinEmiCompatibility",
+    "client.jei.MixinJeiLoginOrder",
     "client.jei.MixinJeiBaseLoot",
     "client.jei.MixinJeiBlockSlotWidget",
     "client.jei.MixinJeiLootSlotWidget",

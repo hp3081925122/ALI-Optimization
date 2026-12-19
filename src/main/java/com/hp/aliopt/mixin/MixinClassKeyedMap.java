@@ -37,6 +37,18 @@ public abstract class MixinClassKeyedMap<T> {
     @Unique
     private final IdentityHashMap<Class<?>, Object> aliopt$resolvedCache = new IdentityHashMap<>(64);
 
+    @Unique
+    private boolean aliopt$viewsExposed;
+
+    // 原映射的集合视图可绕过 put 修改值。暴露视图后缓存最接近的键，每次再读当前值。
+    @Inject(method = {"entrySet", "values", "keySet"}, at = @At("HEAD"))
+    private void aliopt$trackViews(CallbackInfoReturnable<?> cir) {
+        if (!this.aliopt$viewsExposed) {
+            this.aliopt$viewsExposed = true;
+            this.aliopt$resolvedCache.clear();
+        }
+    }
+
     @SuppressWarnings("unchecked")
     @Inject(method = "get", at = @At("HEAD"), cancellable = true)
     private void aliopt$fastGet(Object object, CallbackInfoReturnable<@Nullable T> cir) {
@@ -49,19 +61,20 @@ public abstract class MixinClassKeyedMap<T> {
         }
         Object cached = this.aliopt$resolvedCache.get(requestedType);
         if (cached != null) {
-            cir.setReturnValue(cached == ALIOPT_NOT_FOUND ? null : (T) cached);
+            cir.setReturnValue(cached == ALIOPT_NOT_FOUND ? null
+                    : this.aliopt$viewsExposed ? this.exactMatchMap.get(cached) : (T) cached);
             return;
         }
         T exact = this.exactMatchMap.get(requestedType);
         if (exact != null || this.exactMatchMap.containsKey(requestedType)) {
-            this.aliopt$resolvedCache.put(requestedType, exact == null ? ALIOPT_NOT_FOUND : exact);
+            this.aliopt$resolvedCache.put(requestedType, this.aliopt$viewsExposed ? requestedType : exact == null ? ALIOPT_NOT_FOUND : exact);
             cir.setReturnValue(exact);
             return;
         }
         Class<?> closestKey = this.findClosestSupertypeKey(requestedType);
         if (closestKey != null) {
             T val = this.exactMatchMap.get(closestKey);
-            this.aliopt$resolvedCache.put(requestedType, val == null ? ALIOPT_NOT_FOUND : val);
+            this.aliopt$resolvedCache.put(requestedType, this.aliopt$viewsExposed ? closestKey : val == null ? ALIOPT_NOT_FOUND : val);
             cir.setReturnValue(val);
             return;
         }

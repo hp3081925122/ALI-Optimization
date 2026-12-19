@@ -21,7 +21,8 @@ public abstract class MixinAbstractServer {
             cancellable = true
     )
     private void aliopt$readLootTables(LootDataManager manager, CallbackInfo ci) {
-        if (AlioptConfig.enableGlmIndexing()
+        if (FastLootServerPipeline.isBuilding()
+                || AlioptConfig.enableGlmIndexing()
                 || AlioptConfig.enableLegacyModifierOpt()
                 || AlioptConfig.enableAsyncServerRead()
                 || AlioptConfig.enableFastLocalSync()
@@ -33,7 +34,7 @@ public abstract class MixinAbstractServer {
 
     @Inject(method = "syncLootTables", at = @At("HEAD"), cancellable = true)
     private void aliopt$syncLootTables(Player player, CallbackInfo ci) {
-        if (AlioptConfig.enableAsyncServerRead() || AlioptConfig.enableFastLocalSync()) {
+        if (FastLootServerPipeline.handlesSync() || AlioptConfig.enableAsyncServerRead() || AlioptConfig.enableFastLocalSync()) {
             FastLootServerPipeline.syncLootTables((AbstractServer) (Object) this, player);
             ci.cancel();
         }

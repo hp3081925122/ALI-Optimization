@@ -83,7 +83,7 @@ public final class ParseOptHelper {
      */
     public static void clearServerCaches() {
         TAG_ITEM_CACHE.remove();
-        TooltipSectionOptHelper.clear();
+        LootApi.INSTANCE.clearParseCaches();
         cachedIgnoredListRef = null;
         cachedIgnoredListSize = -1;
         cachedIgnoredSet = Collections.emptySet();
