@@ -19,7 +19,7 @@ import java.util.zip.GZIPOutputStream;
 public final class FastCompressionUtils {
     public static final int MAX_CHUNK_SIZE = 32768;
     private static final int STREAM_BUFFER_SIZE = 65536;
-    private static final DecimalFormat DOUBLE_FORMAT = new DecimalFormat("#0.00");
+    private static final ThreadLocal<DecimalFormat> DOUBLE_FORMAT = ThreadLocal.withInitial(() -> new DecimalFormat("#0.00"));
 
     /** 单人本地未压缩直传帧魔数（"ALI\0"），与标准 GZIP 魔数 0x1F 0x8B 绝不冲突 */
     public static final byte[] LOCAL_RAW_MAGIC = new byte[]{0x41, 0x4C, 0x49, 0x00};
@@ -43,12 +43,15 @@ public final class FastCompressionUtils {
      * 将原始 ByteBuf 打包为带本地直传魔数头的 byte[]（零压缩开销），同时释放 rawBuf。
      */
     public static byte[] packLocalRawPayload(ByteBuf rawBuf) {
-        int rawSize = rawBuf.readableBytes();
-        byte[] tagged = new byte[LOCAL_RAW_MAGIC.length + rawSize];
-        System.arraycopy(LOCAL_RAW_MAGIC, 0, tagged, 0, LOCAL_RAW_MAGIC.length);
-        rawBuf.readBytes(tagged, LOCAL_RAW_MAGIC.length, rawSize);
-        rawBuf.release();
-        return tagged;
+        try {
+            int rawSize = rawBuf.readableBytes();
+            byte[] tagged = new byte[LOCAL_RAW_MAGIC.length + rawSize];
+            System.arraycopy(LOCAL_RAW_MAGIC, 0, tagged, 0, LOCAL_RAW_MAGIC.length);
+            rawBuf.readBytes(tagged, LOCAL_RAW_MAGIC.length, rawSize);
+            return tagged;
+        } finally {
+            rawBuf.release();
+        }
     }
 
     /**
@@ -56,13 +59,17 @@ public final class FastCompressionUtils {
      */
     public static void compressAndStoreData(String modId, ByteBuf rawBuf, BiConsumer<Integer, byte[]> chunkConsumer) {
         int rawSize = rawBuf.readableBytes();
-        byte[] compressedData = compressByteBuf(rawBuf, AlioptConfig.compressionLevel());
-        rawBuf.release();
+        byte[] compressedData;
+        try {
+            compressedData = compressByteBuf(rawBuf, AlioptConfig.compressionLevel());
+        } finally {
+            rawBuf.release();
+        }
         sliceToChunks(compressedData, chunkConsumer);
         CommonLogUtils.getLogger(modId).info(
                 "Compressed data ({} MB -> {} MB) and stored in {} chunk(s)",
-                DOUBLE_FORMAT.format((double) rawSize / 1024.0 / 1024.0),
-                DOUBLE_FORMAT.format((double) compressedData.length / 1024.0 / 1024.0),
+                DOUBLE_FORMAT.get().format((double) rawSize / 1024.0 / 1024.0),
+                DOUBLE_FORMAT.get().format((double) compressedData.length / 1024.0 / 1024.0),
                 (int) Math.ceil((double) compressedData.length / (double) MAX_CHUNK_SIZE)
         );
     }
@@ -77,8 +84,8 @@ public final class FastCompressionUtils {
         sliceToChunks(compressedData, chunkConsumer);
         CommonLogUtils.getLogger(modId).info(
                 "Compressed data ({} MB -> {} MB) and stored in {} chunk(s)",
-                DOUBLE_FORMAT.format((double) rawSize / 1024.0 / 1024.0),
-                DOUBLE_FORMAT.format((double) compressedData.length / 1024.0 / 1024.0),
+                DOUBLE_FORMAT.get().format((double) rawSize / 1024.0 / 1024.0),
+                DOUBLE_FORMAT.get().format((double) compressedData.length / 1024.0 / 1024.0),
                 (int) Math.ceil((double) compressedData.length / (double) MAX_CHUNK_SIZE)
         );
     }
@@ -90,7 +97,7 @@ public final class FastCompressionUtils {
         if (isLocalRawPayload(payload)) {
             return Unpooled.wrappedBuffer(payload, LOCAL_RAW_MAGIC.length, payload.length - LOCAL_RAW_MAGIC.length);
         }
-        int estimatedSize = Math.max(65536, Math.min(payload.length * 6, 32 * 1024 * 1024));
+        int estimatedSize = Math.max(65536, Math.min((int) Math.min((long) payload.length * 6, Integer.MAX_VALUE), 32 * 1024 * 1024));
         ByteBuf out = Unpooled.buffer(estimatedSize);
         byte[] buffer = new byte[STREAM_BUFFER_SIZE];
         try (GZIPInputStream gzip = new GZIPInputStream(new ByteArrayInputStream(payload), STREAM_BUFFER_SIZE)) {
@@ -98,6 +105,9 @@ public final class FastCompressionUtils {
             while ((read = gzip.read(buffer)) != -1) {
                 out.writeBytes(buffer, 0, read);
             }
+        } catch (RuntimeException | Error e) {
+            out.release();
+            throw e;
         } catch (IOException e) {
             out.release();
             throw new RuntimeException(e);

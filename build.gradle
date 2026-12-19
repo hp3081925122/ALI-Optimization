@@ -34,6 +34,14 @@ base {
 
 java.toolchain.languageVersion = JavaLanguageVersion.of(21)
 
+// 两代前置分别编译，只在开发运行时切换实际加载的依赖。
+def aliGeneration = providers.gradleProperty('aliGeneration').orElse('3').get()
+if (!(aliGeneration in ['2', '3'])) throw new GradleException('aliGeneration 只能为 2 或 3')
+def ali2Libraries = ['curse.maven:advanced-core-info-1661923:9817262', 'curse.maven:advanced-loot-info-1205426:9817268']
+def ali3Libraries = ['curse.maven:advanced-core-info-1661923:10342538', 'curse.maven:advanced-loot-info-1205426:10342558']
+sourceSets { ali3 }
+configurations { ali3LibrariesClasspath }
+
 neoForge {
     version = project.neo_version
 
@@ -68,6 +76,7 @@ neoForge {
     mods {
         "${project.mod_id}" {
             sourceSet(sourceSets.main)
+            sourceSet(sourceSets.ali3)
         }
     }
 }
@@ -75,8 +84,9 @@ neoForge {
 sourceSets.main.resources { srcDir 'src/generated/resources' }
 
 dependencies {
-    implementation "curse.maven:advanced-core-info-1661923:9817262"
-    implementation "curse.maven:advanced-loot-info-1205426:9817268"
+    ali2Libraries.each { compileOnly(it) }
+    ali3Libraries.each { ali3LibrariesClasspath(it) }
+    (aliGeneration == '3' ? ali3Libraries : ali2Libraries).each { runtimeOnly(it) }
     implementation "curse.maven:jei-238222:8792638"
     // 仅编译期引入 EMI API 以支持可选兼容 Mixin（运行时由 AlioptMixinPlugin 检测，绝不写入 neoforge.mods.toml）
     compileOnly "dev.emi:emi-neoforge:1.1.24+1.21.1:api"
@@ -126,3 +136,15 @@ tasks.withType(JavaCompile).configureEach {
     options.release = 21
     options.encoding = 'UTF-8'
 }
+
+// 新版独有代码引用主源码的公共实现，编译时排除旧版同名类。
+sourceSets.ali3.compileClasspath = files(
+        tasks.named('compileJava').flatMap { it.destinationDirectory },
+        configurations.ali3LibrariesClasspath,
+        sourceSets.main.compileClasspath.filter { !it.name.startsWith('advanced-loot-info-') && !it.name.startsWith('advanced-core-info-') }
+)
+tasks.named('compileAli3Java', JavaCompile).configure {
+    options.compilerArgs += ['-proc:none']
+}
+tasks.named('classes').configure { dependsOn tasks.named('ali3Classes') }
+tasks.named('jar', Jar).configure { from sourceSets.ali3.output }

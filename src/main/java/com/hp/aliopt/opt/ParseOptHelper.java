@@ -106,7 +106,7 @@ public final class ParseOptHelper {
         ENCHANT_SINGLE_MATCH_CACHE.clear();
         cachedReverseProvider = null;
         REVERSE_REGISTRY_CACHE.clear();
-        TooltipSectionOptHelper.clear();
+        LootApi.INSTANCE.clearParseCaches();
     }
 
     /**
@@ -143,6 +143,28 @@ public final class ParseOptHelper {
             return items.length > 0;
         }
         return resolveTagHasAnyUncached(tag);
+    }
+
+    public static int getTagMaxStackSize(TagKey<? extends ItemLike> tag) {
+        Map<TagKey<?>, Item[]> cache = TAG_ITEM_CACHE.get();
+        Item[] items = cache != null ? cache.get(tag) : null;
+        if (items == null) {
+            items = resolveTagItemsUncached(tag);
+            if (cache != null) {
+                cache.put(tag, items);
+            }
+        }
+        int max = 0;
+        for (int i = 0; i < items.length; ++i) {
+            ItemStack stack = items[i].getDefaultInstance();
+            if (!stack.isEmpty()) {
+                int s = stack.getMaxStackSize();
+                if (s > max) {
+                    max = s;
+                }
+            }
+        }
+        return max;
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})

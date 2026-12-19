@@ -4,6 +4,7 @@ import com.hp.aliopt.config.AlioptConfig;
 import com.hp.aliopt.opt.TooltipNodeAccess;
 import com.hp.aliopt.opt.TooltipPaletteAccess;
 import com.yanny.aci.api.NumberInterval;
+import com.yanny.aci.tooltip.CacheKey;
 import com.yanny.aci.tooltip.TooltipContext;
 import com.yanny.aci.tooltip.TooltipNode;
 import com.yanny.aci.tooltip.TooltipNodePalette;
@@ -11,6 +12,7 @@ import com.yanny.aci.tooltip.TooltipNumber;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
 import org.jetbrains.annotations.Nullable;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
@@ -19,6 +21,7 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
+import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -30,6 +33,20 @@ import java.util.List;
  */
 @Mixin(value = TooltipNode.class, remap = false)
 public abstract class MixinTooltipNode implements TooltipNodeAccess {
+    @Shadow @Final private String key;
+    @Shadow @Final private String[] values;
+    @Shadow @Final private Component component;
+    @Shadow @Final private TooltipNumber number;
+    @Shadow @Final private List<NumberInterval> intervals;
+    @Shadow @Final private short flags;
+    @Shadow @Final private List<TooltipNode> children;
+
+    @Override
+    public CacheKey aliopt$decodedKey() {
+        return new CacheKey(this.key, this.values == null ? null : Arrays.asList(this.values),
+                this.component, this.number, this.intervals, this.flags, this.children);
+    }
+
     @Unique
     private static final String[] ALIOPT_INDENTS = aliopt$buildIndents();
 

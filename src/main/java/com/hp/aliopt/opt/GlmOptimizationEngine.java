@@ -6,17 +6,9 @@ import com.hp.aliopt.mixin.accessor.AliServerRegistryAccessor;
 import com.hp.aliopt.mixin.accessor.CompositeConditionAccessor;
 import com.hp.aliopt.mixin.accessor.LootContextAccessor;
 import com.hp.aliopt.mixin.accessor.LootTableIdConditionAccessor;
-import com.yanny.aci.CommonLogUtils;
-import com.yanny.aci.language.CoreLang;
 import com.yanny.aci.manager.ManagedRegistry;
-import com.yanny.aci.tooltip.CoreTooltipUtils;
-import com.yanny.aci.tooltip.TooltipBuilder;
-import com.yanny.aci.tooltip.TooltipNode;
-import com.yanny.ali.api.IOperation;
 import com.yanny.ali.api.IServerUtils;
-import com.yanny.ali.configuration.AliConfig;
 import com.yanny.ali.manager.AliServerRegistry;
-import com.yanny.ali.plugin.common.nodes.GlobalLootModifierNode;
 import com.yanny.ali.plugin.glm.GlobalLootModifierUtils;
 import com.yanny.ali.plugin.glm.IGlobalLootModifierWrapper;
 import com.yanny.ali.plugin.glm.ILootContextPreparer;
@@ -24,10 +16,8 @@ import com.yanny.ali.plugin.glm.IPageLootModifier;
 import com.yanny.ali.plugin.glm.IPageResolver;
 import com.yanny.ali.plugin.glm.LootPage;
 import com.yanny.ali.plugin.glm.Match;
-import com.yanny.ali.plugin.glm.PageMatch;
 import com.yanny.ali.plugin.glm.ParamState;
 import com.yanny.ali.plugin.glm.Verdict;
-import com.yanny.ali.plugin.server.TooltipUtils;
 import net.minecraft.world.item.ItemStack;
 import java.util.Optional;
 import java.util.function.Predicate;
@@ -92,18 +82,6 @@ public final class GlmOptimizationEngine {
     /** 恒为真的物品过滤谓词常量，供 filterByItems 识别并跳过无意义的物品树遍历 */
     public static final Predicate<ItemStack> ALWAYS_TRUE_PREDICATE = stack -> true;
 
-    /** 自动探测 GLM 序列化结果缓存 */
-    private static final Map<IGlobalLootModifierWrapper, Optional<List<IOperation>>> CACHED_SERIALIZED_OPS =
-            Collections.synchronizedMap(new IdentityHashMap<>());
-
-    /** 自动探测 GLM 反射字段节点缓存（序列化失败时按 modifier 实例仅反射一次） */
-    private static final Map<IGlobalLootModifierWrapper, TooltipNode> CACHED_FALLBACK_FIELDS =
-            Collections.synchronizedMap(new IdentityHashMap<>());
-
-    /** 自动探测 GLM 反射回退操作列表缓存（按 modifier + unexplained 条件列表复用） */
-    private static final Map<IGlobalLootModifierWrapper, Map<List<LootItemCondition>, List<IOperation>>> CACHED_FALLBACK_OPS =
-            Collections.synchronizedMap(new IdentityHashMap<>());
-
     /** 当前构建线程绑定的快速探测器 */
     private static final ThreadLocal<FastPageProbe> ACTIVE_PROBE = new ThreadLocal<>();
 
@@ -139,9 +117,7 @@ public final class GlmOptimizationEngine {
     public static void clearModifierMeta() {
         MODIFIER_META.clear();
         LAST_CREATED_META.remove();
-        CACHED_SERIALIZED_OPS.clear();
-        CACHED_FALLBACK_FIELDS.clear();
-        CACHED_FALLBACK_OPS.clear();
+        LootApi.INSTANCE.clearModifiers();
     }
 
     /**
@@ -149,91 +125,10 @@ public final class GlmOptimizationEngine {
      * 对 Codec 序列化成功与反射回退两条路径均做缓存，避免匹配上万页面的修改器重复执行反射与提示词构建。
      */
     public static Optional<IPageLootModifier> createCachedAutoDetectedModifier(IServerUtils utils, IGlobalLootModifierWrapper modifier) {
-        if (!modifier.isLootModifier()) {
-            return Optional.empty();
-        }
-        IPageLootModifier inner = GlobalLootModifierUtils.getLootModifier(
-                utils,
-                modifier.getLootModifier(),
-                modifier.getConditions(),
-                (page, conditions) -> resolveAutoDetectedOperations(utils, modifier, conditions)
-        );
-        IPageLootModifier wrapped = new CachedAutoDetectedModifier(inner);
-        GlmMeta meta = MODIFIER_META.get(inner);
-        if (meta != null) {
-            MODIFIER_META.put(wrapped, meta);
-        }
         LAST_CREATED_META.remove();
-        return Optional.of(wrapped);
-    }
-
-    private static List<IOperation> resolveAutoDetectedOperations(
-            IServerUtils utils,
-            IGlobalLootModifierWrapper modifier,
-            List<LootItemCondition> conditions
-    ) {
-        Optional<List<IOperation>> serialized = CACHED_SERIALIZED_OPS.computeIfAbsent(
-                modifier,
-                m -> buildSerializedOperations(utils, m)
-        );
-        if (serialized.isPresent()) {
-            return serialized.get();
-        }
-        Map<List<LootItemCondition>, List<IOperation>> byConds =
-                CACHED_FALLBACK_OPS.computeIfAbsent(modifier, m -> new HashMap<>(4));
-        List<IOperation> cachedOps = byConds.get(conditions);
-        if (cachedOps != null) {
-            return cachedOps;
-        }
-        TooltipNode fieldsNode = CACHED_FALLBACK_FIELDS.computeIfAbsent(modifier, m -> {
-            TooltipBuilder fieldsTooltip = utils.getValueTooltip(utils, m.getName())
-                    .add(CoreTooltipUtils.getClassTooltip(m.getLootModifier().getClass()));
-            TooltipUtils.addObjectFields(utils, fieldsTooltip, m.getLootModifier(), m.getLootModifierClass());
-            return fieldsTooltip.build(CoreLang.Utils.AUTO_DETECTED);
-        });
-        TooltipBuilder tooltip = TooltipBuilder.array(b -> {
-            b.add(fieldsNode);
-            b.add(utils.getValueTooltip(utils, conditions));
-        });
-        List<IOperation> built = List.of(new IOperation.AddOperation(ALWAYS_TRUE_PREDICATE, new GlobalLootModifierNode(tooltip.build())));
-        byConds.put(List.copyOf(conditions), built);
-        return built;
-    }
-
-    private static Optional<List<IOperation>> buildSerializedOperations(IServerUtils utils, IGlobalLootModifierWrapper modifier) {
-        try {
-            TooltipBuilder tooltip = utils.getValueTooltip(utils, modifier.getName())
-                    .add(CoreTooltipUtils.getClassTooltip(modifier.getLootModifier().getClass()));
-            tooltip.add(TooltipUtils.getJsonTooltip(utils, modifier.serialize()));
-            return Optional.of(List.of(new IOperation.AddOperation(
-                    ALWAYS_TRUE_PREDICATE,
-                    new GlobalLootModifierNode(tooltip.build(CoreLang.Utils.AUTO_DETECTED))
-            )));
-        } catch (Throwable e) {
-            if (((AliConfig) utils.getConfiguration()).logMoreStatistics) {
-                CommonLogUtils.getLogger("ali").warn("Failed to get GLM info from serialized data for {}", modifier.getName(), e);
-            }
-            return Optional.empty();
-        }
-    }
-
-    private record CachedAutoDetectedModifier(IPageLootModifier delegate) implements IPageLootModifier {
-        @Override
-        @NotNull
-        public PageMatch test(LootPage page) {
-            return this.delegate.test(page);
-        }
-
-        @Override
-        @NotNull
-        public List<IOperation> getOperations(LootPage page, PageMatch match) {
-            return this.delegate.getOperations(page, match);
-        }
-
-        @Override
-        public boolean isAutoDetected() {
-            return true;
-        }
+        Optional<IPageLootModifier> result = LootApi.INSTANCE.autoDetected(utils, modifier);
+        recordAutoDetectedWrapper(result.orElse(null));
+        return result;
     }
 
     /**
